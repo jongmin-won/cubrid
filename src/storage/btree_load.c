@@ -980,6 +980,16 @@ btree_key_column_is_widened (TP_DOMAIN * old_type, TP_DOMAIN * new_type)
       return (old_type->precision <= new_type->precision && TP_DOMAIN_CODESET (old_type) == TP_DOMAIN_CODESET (new_type)
 	      && TP_DOMAIN_COLLATION (old_type) == TP_DOMAIN_COLLATION (new_type));
 
+    case DB_TYPE_NUMERIC:
+      /* a stored key carries its digits and scale, so a float NUMERIC reads it as it is, and a fixed one with more
+       * precision reads it when the scale is the same */
+      if (new_type->precision == DB_DEFAULT_NUMERIC_PRECISION)
+	{
+	  return true;
+	}
+      return (old_type->precision != DB_DEFAULT_NUMERIC_PRECISION && old_type->precision <= new_type->precision
+	      && old_type->scale == new_type->scale);
+
     default:
       return tp_domain_match (old_type, new_type, TP_EXACT_MATCH) != 0;
     }
@@ -1036,6 +1046,7 @@ xbtree_change_key_type (THREAD_ENTRY * thread_p, BTID * btid, TP_DOMAIN * key_ty
   OR_BUF buf;
   RECDES old_rec, new_rec;
   char new_rec_buf[IO_MAX_PAGE_SIZE + BTREE_MAX_ALIGN];
+  int fixed_size;
   int error = NO_ERROR;
 
   assert (btid != NULL && key_type != NULL && is_changed != NULL);
@@ -1050,6 +1061,8 @@ xbtree_change_key_type (THREAD_ENTRY * thread_p, BTID * btid, TP_DOMAIN * key_ty
       ASSERT_ERROR_AND_SET (error);
       return error;
     }
+
+  (void) pgbuf_check_page_ptype (thread_p, root_page, PAGE_BTREE);
 
   if (spage_get_record (thread_p, root_page, HEADER, &old_rec, PEEK) != S_SUCCESS)
     {
@@ -1085,23 +1098,21 @@ xbtree_change_key_type (THREAD_ENTRY * thread_p, BTID * btid, TP_DOMAIN * key_ty
       goto end;
     }
 
-  /* a precision of OR_DOMAIN_PRECISION_MAX or more takes one more word in the packed domain, and the recovery of a
-   * header update (btree_rv_nodehdr_undoredo_update) expects the record to keep its length, so such an index is
-   * rebuilt instead */
+  /* a precision of OR_DOMAIN_PRECISION_MAX or more takes one more word in the packed domain, and the header record
+   * keeps its length only when the packed domain does, so such an index is rebuilt instead */
   if (new_rec.length != old_rec.length)
     {
       goto end;
     }
 
-  log_append_undoredo_data2 (thread_p, RVBT_NDHEADER_UPD, &btid->vfid, root_page, HEADER, old_rec.length,
-			     new_rec.length, old_rec.data, new_rec.data);
+  /* log only the packed key domain. A root split or a max key length change made after this keeps the rest of the
+   * header when this is undone */
+  fixed_size = (int) offsetof (BTREE_ROOT_HEADER, packed_key_domain);
+  log_append_undoredo_data2 (thread_p, RVBT_ROOTHEADER_KEY_TYPE_UPD, &btid->vfid, root_page, HEADER,
+			     old_rec.length - fixed_size, new_rec.length - fixed_size, old_rec.data + fixed_size,
+			     new_rec.data + fixed_size);
 
-  if (spage_update (thread_p, root_page, HEADER, &new_rec) != SP_SUCCESS)
-    {
-      assert (false);
-      ASSERT_ERROR_AND_SET (error);
-      goto end;
-    }
+  memcpy (old_rec.data + fixed_size, new_rec.data + fixed_size, new_rec.length - fixed_size);
   pgbuf_set_dirty (thread_p, root_page, DONT_FREE);
 
   *is_changed = true;

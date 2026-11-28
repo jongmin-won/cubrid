@@ -11186,7 +11186,8 @@ do_alter_clause_change_attribute (PARSER_CONTEXT * const parser, PT_NODE * const
 	}
     }
 
-  /* the indexes of a NUMERIC changed by its schema only are made again for the new key domain */
+  /* the indexes of a column changed by its schema only take the new key domain in their root header, or are made
+   * again where they cannot */
   if (is_srv_update_needed || is_att_prop_set (attr_chg_prop.p[P_TYPE], ATT_CHG_TYPE_PREC_INCR)
       || is_att_prop_set (attr_chg_prop.p[P_TYPE], ATT_CHG_TYPE_NUMERIC_PREC_INCR))
     {
@@ -15422,7 +15423,14 @@ do_change_att_index_key_types (MOP class_mop, const OID * partition_oids, int pa
   error = sm_update_statistics_without_gathering_stats (class_mop, STATS_WITH_SAMPLING);
   for (i = 0; error == NO_ERROR && partition_oids != NULL && i < partition_count; i++)
     {
-      error = sm_update_statistics_without_gathering_stats (ws_mop (&partition_oids[i], NULL), STATS_WITH_SAMPLING);
+      MOP partition_mop = ws_mop (&partition_oids[i], NULL);
+
+      if (partition_mop == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error);
+	  break;
+	}
+      error = sm_update_statistics_without_gathering_stats (partition_mop, STATS_WITH_SAMPLING);
     }
 
   return error;
