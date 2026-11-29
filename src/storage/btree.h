@@ -249,6 +249,7 @@ struct btree_scan
   bool clear_common_prefix_key;	// 
   bool is_cur_key_compressed;	/* If false, cur_key is a complete key.
 				 * Otherwise it must be combined with common_prefix_key. */
+  bool can_keep_whole_key;	/* whether a compressed leaf of the index can hold a key that keeps its prefix */
   bts_attid_idx_info attid_idxs;
 
   bool is_cur_key_copied;
@@ -352,6 +353,7 @@ struct btree_scan
     (bts)->oid_pos = 0;					\
     (bts)->restart_scan = 0;                    	\
     (bts)->is_cur_key_compressed = false;               \
+    (bts)->can_keep_whole_key = true;                   \
     (bts)->common_prefix_size = COMMON_PREFIX_UNKNOWN;  \
     BTREE_INIT_SCAN_ATTID_IDXS_INFO((bts));             \
     btree_init_temp_key_value (&(bts)->clear_common_prefix_key, &(bts)->common_prefix_key); \
@@ -860,6 +862,7 @@ extern int btree_rv_update_tran_stats (THREAD_ENTRY * thread_p, LOG_RCV * recv);
 extern void btree_rv_roothdr_dump (FILE * fp, int length, void *data);
 extern int btree_rv_ovfid_undoredo_update (THREAD_ENTRY * thread_p, LOG_RCV * recv);
 extern void btree_rv_ovfid_dump (FILE * fp, int length, void *data);
+extern int btree_rv_key_type_undoredo_update (THREAD_ENTRY * thread_p, LOG_RCV * recv);
 extern int btree_rv_nodehdr_undoredo_update (THREAD_ENTRY * thread_p, LOG_RCV * recv);
 extern int btree_rv_nodehdr_redo_insert (THREAD_ENTRY * thread_p, LOG_RCV * recv);
 extern int btree_rv_nodehdr_undo_insert (THREAD_ENTRY * thread_p, LOG_RCV * recv);

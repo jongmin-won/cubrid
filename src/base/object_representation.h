@@ -1504,6 +1504,7 @@ STATIC_INLINE void or_multi_set_not_null (char *nullmap_ptr, const int index) __
 STATIC_INLINE void or_multi_set_null (char *nullmap_ptr, const int index) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE bool or_multi_is_not_null (char *nullmap_ptr, const int index) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE bool or_multi_is_null (char *nullmap_ptr, const int index) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE bool or_multi_prefix_is_null (char *nullmap_ptr, const int n_prefix) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE char *or_multi_get_offset_table (char *nullmap_ptr, const int n_elements) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE char *or_multi_get_element_offset_ptr (char *nullmap_ptr, const int n_elements, const int index)
   __attribute__ ((ALWAYS_INLINE));
@@ -2759,6 +2760,23 @@ STATIC_INLINE bool
 or_multi_is_null (char *nullmap_ptr, const int index)
 {
   return !or_multi_is_not_null (nullmap_ptr, index);
+}
+
+/* whether the first n_prefix elements are all null */
+STATIC_INLINE bool
+or_multi_prefix_is_null (char *nullmap_ptr, const int n_prefix)
+{
+  int i;
+
+  for (i = 0; i < n_prefix; i++)
+    {
+      if (or_multi_is_not_null (nullmap_ptr, i))
+	{
+	  return false;
+	}
+    }
+
+  return true;
 }
 
 STATIC_INLINE char *
