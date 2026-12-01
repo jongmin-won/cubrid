@@ -938,7 +938,13 @@ struct rvfun RV_fun[] = {
    serial_rv_undo_ddl_update,
    NULL,
    log_rv_dump_hexa,
-   NULL}
+   NULL},
+  {RVBT_ROOTHEADER_KEY_TYPE_UPD,
+   "RVBT_ROOTHEADER_KEY_TYPE_UPD",
+   btree_rv_key_type_undoredo_update,
+   btree_rv_key_type_undoredo_update,
+   log_rv_dump_hexa,
+   log_rv_dump_hexa}
 };
 
 /*

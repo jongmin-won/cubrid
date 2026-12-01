@@ -775,10 +775,11 @@ static int mr_data_readval_midxkey (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * 
 				    char *copy_buf, int copy_buf_len);
 static int mr_index_readval_midxkey (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy,
 				     char *copy_buf, int copy_buf_len);
+/* called only for two keys of other domains: kept out of the per-column loop of pr_midxkey_compare_resolved */
 static DB_VALUE_COMPARE_RESULT pr_midxkey_compare_element (char *mem1, char *mem2, TP_DOMAIN * dom1, TP_DOMAIN * dom2,
 							   int do_coercion, int total_order, int column,
 							   PR_MIDXKEY_ELEMENT_COMPARE element_compare,
-							   const void *element_context);
+							   const void *element_context) __attribute__ ((cold));
 static DB_VALUE_COMPARE_RESULT mr_index_cmpdisk_midxkey (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercion,
 							 int total_order, int *start_colp);
 static DB_VALUE_COMPARE_RESULT mr_data_cmpdisk_midxkey (void *mem1, void *mem2, TP_DOMAIN * domain, int do_coercion,
@@ -7678,6 +7679,7 @@ pr_midxkey_compare_element (char *mem1, char *mem2, TP_DOMAIN * dom1, TP_DOMAIN 
   DB_VALUE val1, val2;
   bool error = false;
   OR_BUF buf_val1, buf_val2;
+  TP_DOMAIN *read_dom1, *read_dom2;
   bool comparable = true;
 
   if (dom1->is_desc != dom2->is_desc)
@@ -7692,13 +7694,18 @@ pr_midxkey_compare_element (char *mem1, char *mem2, TP_DOMAIN * dom1, TP_DOMAIN 
   db_make_null (&val1);
   db_make_null (&val2);
 
-  if (dom1->type->index_readval (&buf_val1, &val1, dom1, -1, false, NULL, 0) != NO_ERROR)
+  /* a NUMERIC keeps its digits and scale in its disk header, so the float domain reads one an index key domain
+   * narrowed by a rollback no longer fits */
+  read_dom1 = (TP_DOMAIN_TYPE (dom1) == DB_TYPE_NUMERIC) ? &tp_Numeric_domain : dom1;
+  read_dom2 = (TP_DOMAIN_TYPE (dom2) == DB_TYPE_NUMERIC) ? &tp_Numeric_domain : dom2;
+
+  if (dom1->type->index_readval (&buf_val1, &val1, read_dom1, -1, false, NULL, 0) != NO_ERROR)
     {
       error = true;
       goto clean_up;
     }
 
-  if (dom2->type->index_readval (&buf_val2, &val2, dom2, -1, false, NULL, 0) != NO_ERROR)
+  if (dom2->type->index_readval (&buf_val2, &val2, read_dom2, -1, false, NULL, 0) != NO_ERROR)
     {
       error = true;
       goto clean_up;

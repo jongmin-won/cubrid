@@ -1766,6 +1766,12 @@ pt_bind_names_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
 	      return node;
 	    }
 
+	  /* the non-leaf keys of a NUMERIC index read as float NUMERIC (btree_generate_prefix_domain) */
+	  if (TP_DOMAIN_TYPE (key_domain) == DB_TYPE_NUMERIC)
+	    {
+	      key_domain = tp_domain_resolve_default (DB_TYPE_NUMERIC);
+	    }
+
 	  /* Generate one data_type sample */
 	  key_type.type_enum = pt_db_to_type_enum (TP_DOMAIN_TYPE (key_domain));
 	  key_type.data_type = pt_domain_to_data_type (parser, key_domain);

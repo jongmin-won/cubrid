@@ -1513,6 +1513,9 @@ static int btree_node_calculate_common_prefix (THREAD_ENTRY * thread_p, BTID_INT
 static bool btree_leaf_key_can_be_fence (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int slot_id,
 					 int n_prefix, int prefix_size, int max_key_len);
 static int btree_midxkey_prefix_size (DB_VALUE * key, int n_prefix);
+static int btree_compressible_prefix (TP_DOMAIN * key_type);
+static void btree_node_info_key_takes_any_length (DB_VALUE * key);
+static bool btree_split_keeps_no_fence (THREAD_ENTRY * thread_p, BTID_INT * btid);
 static int btree_leaf_read_lower_fence (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr,
 					DB_VALUE * fence_key, bool * clear_fence_key, int copy_key);
 static int btree_leaf_uncompress_keys (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr,
@@ -6413,7 +6416,7 @@ xbtree_delete_index (THREAD_ENTRY * thread_p, BTID * btid)
  *   btid(in):
  *
  * Note: This routine returns a varying domain of the same precision for fixed domains which are one of the string
- *       types. For all other domains, it returns the same domain.
+ *       types, and the float NUMERIC domain for a fixed NUMERIC key. For all other domains, it returns the same domain.
  */
 TP_DOMAIN *
 btree_generate_prefix_domain (BTID_INT * btid)
@@ -6433,6 +6436,12 @@ btree_generate_prefix_domain (BTID_INT * btid)
       var_domain =
 	tp_domain_resolve (vartype, domain->class_mop, domain->precision, domain->scale, domain->setdomain,
 			   domain->collation_id);
+    }
+  else if (dbtype == DB_TYPE_NUMERIC && domain->precision != DB_DEFAULT_NUMERIC_PRECISION)
+    {
+      /* a NUMERIC keeps its digits and scale in its disk header, so the float domain reads a non-leaf key a split
+       * under a wider key domain left */
+      var_domain = tp_domain_resolve_default (DB_TYPE_NUMERIC);
     }
   else
     {
@@ -12626,7 +12635,8 @@ btree_merge_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
       /* Get common prefix of left_fence_key and right_fence_key. */
       assert (!DB_IS_NULL (&left_fence_key));
       assert (!DB_IS_NULL (&right_fence_key));
-      merged_prefix = pr_midxkey_common_prefix (&left_fence_key, &right_fence_key);
+      merged_prefix = MIN (pr_midxkey_common_prefix (&left_fence_key, &right_fence_key),
+			   btree_compressible_prefix (btid->key_type));
     }
 
   /***********************************************************
@@ -18232,6 +18242,95 @@ btree_midxkey_prefix_size (DB_VALUE * key, int n_prefix)
 }
 
 /*
+ * btree_node_info_key_takes_any_length () - Let a key shown by SELECT_BTREE_NODE_INFO be of any length
+ *   return: nothing
+ *   key(in/out): a first or last key of a node
+ *
+ * Note: A split is not undone by a rollback, so a fence or a separator written under a widened key domain stays
+ *	 longer than the key domain the rollback restores.
+ */
+static void
+btree_node_info_key_takes_any_length (DB_VALUE * key)
+{
+  if (DB_VALUE_TYPE (key) == DB_TYPE_VARCHAR || DB_VALUE_TYPE (key) == DB_TYPE_VARBIT)
+    {
+      key->domain.char_info.length = TP_FLOATING_PRECISION_VALUE;
+    }
+}
+
+/*
+ * btree_split_keeps_no_fence () - Does a split of this index leave no leaf fence
+ *   return: true if the split writes no fence
+ *   btid(in): B+tree index identifier
+ *
+ * Note: A split is not undone by a rollback. A single column NUMERIC index reads its leaf fences in its key domain, so
+ *	 a fence a split wrote under a key domain the transaction widened (xbtree_change_key_type) could not be read
+ *	 after the rollback narrows it again. Its splits leave no fence until the transaction ends, as a leaf of a
+ *	 bulk loaded index has none. The undo of a restart has no such transaction state and leaves none either.
+ */
+static bool
+btree_split_keeps_no_fence (THREAD_ENTRY * thread_p, BTID_INT * btid)
+{
+  LOG_TDES *tdes;
+
+  if (TP_DOMAIN_TYPE (btid->key_type) != DB_TYPE_NUMERIC)
+    {
+      return false;
+    }
+  if (log_is_in_crash_recovery ())
+    {
+      return true;
+    }
+  tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  return tdes != NULL && tdes->has_widened_key_type;
+}
+
+/*
+ * btree_compressible_prefix () - The number of first key columns a compressed leaf can take from its fence
+ *   return: the number of columns before the first one that can store an equal value in other bytes
+ *   key_type(in): midxkey domain of the index
+ *
+ * Note: A compressed key reads its prefix from the fence, so a column whose equal values can differ in bytes (a float
+ *	 NUMERIC, a VARBIT, a string of a non-binary collation, a VARCHAR with ignore_trailing_space) is not compressed,
+ *	 nor any column after it.
+ */
+static int
+btree_compressible_prefix (TP_DOMAIN * key_type)
+{
+  TP_DOMAIN *dom;
+  int i, coll;
+
+  for (dom = key_type->setdomain, i = 0; dom != NULL; dom = dom->next, i++)
+    {
+      switch (TP_DOMAIN_TYPE (dom))
+	{
+	case DB_TYPE_NUMERIC:
+	case DB_TYPE_VARBIT:
+	  return i;
+
+	case DB_TYPE_VARCHAR:
+	case DB_TYPE_CHAR:
+	  coll = TP_DOMAIN_COLLATION (dom);
+	  if (coll != LANG_COLL_ISO_BINARY && coll != LANG_COLL_UTF8_BINARY && coll != LANG_COLL_EUCKR_BINARY
+	      && coll != LANG_COLL_BINARY)
+	    {
+	      return i;
+	    }
+	  if (TP_DOMAIN_TYPE (dom) == DB_TYPE_VARCHAR && prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE))
+	    {
+	      return i;
+	    }
+	  break;
+
+	default:
+	  break;
+	}
+    }
+
+  return i;
+}
+
+/*
  * btree_leaf_read_lower_fence () - Read the key of the lower fence of a leaf
  *   return: error code
  *   page_ptr(in): leaf page with a lower fence
@@ -18362,7 +18461,7 @@ btree_node_calculate_common_prefix (THREAD_ENTRY * thread_p, BTID_INT * btid, PA
   assert (!btree_leaf_is_flaged (&peek_rec, BTREE_LEAF_RECORD_OVERFLOW_KEY));
   assert (DB_VALUE_TYPE (&uf_key) == DB_TYPE_MIDXKEY);
 
-  diff_column = pr_midxkey_common_prefix (&lf_key, &uf_key);
+  diff_column = MIN (pr_midxkey_common_prefix (&lf_key, &uf_key), btree_compressible_prefix (btid->key_type));
 
   btree_clear_key_value (&lf_clear_key, &lf_key);
   btree_clear_key_value (&uf_clear_key, &uf_key);
@@ -18517,7 +18616,7 @@ static int
 btree_compress_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr)
 {
   BTREE_NODE_HEADER *header;
-  int i, key_cnt, diff_column;
+  int i, key_cnt, diff_column, old_prefix;
   RECDES peek_rec, rec;
   char rec_buf[IO_MAX_PAGE_SIZE + BTREE_MAX_ALIGN];
   DB_VALUE key;
@@ -18531,7 +18630,14 @@ btree_compress_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr
 
   key_cnt = btree_node_number_of_keys (thread_p, page_ptr);
 
+  old_prefix = btree_node_get_common_prefix (thread_p, btid, page_ptr);
   diff_column = btree_node_calculate_common_prefix (thread_p, btid, page_ptr);
+  if (diff_column >= 0 && diff_column < old_prefix)
+    {
+      /* The keys already left the prefix of the fence, so it is kept. The compressible prefix lowers only when
+       * ignore_trailing_space was changed after the keys were written (btree_compressible_prefix). */
+      diff_column = old_prefix;
+    }
   if (diff_column == 0)
     {
       return 0;
@@ -18780,7 +18886,7 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
 	}
     }
 
-  if (prm_get_bool_value (PRM_ID_USE_BTREE_FENCE_KEY) == false)
+  if (prm_get_bool_value (PRM_ID_USE_BTREE_FENCE_KEY) == false || btree_split_keeps_no_fence (thread_p, btid))
     {
       flag_fence_insert = false;
     }
@@ -18849,7 +18955,8 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
     }
 
   rheader->split_info = qheader->split_info;
-  rheader->common_prefix = 0;
+  /* the keys moved from Q keep the prefix of Q, with the separator as the lower fence of R */
+  rheader->common_prefix = (flag_fence_insert && !uncompress_halves) ? q_prefix : 0;
 
   FI_TEST (thread_p, FI_TEST_BTREE_MANAGER_RANDOM_EXIT, 0);
 
@@ -19693,7 +19800,7 @@ btree_split_root (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
 	}
     }
 
-  if (prm_get_bool_value (PRM_ID_USE_BTREE_FENCE_KEY) == false)
+  if (prm_get_bool_value (PRM_ID_USE_BTREE_FENCE_KEY) == false || btree_split_keeps_no_fence (thread_p, btid))
     {
       flag_fence_insert = false;
     }
@@ -23661,6 +23768,41 @@ error:
 }
 
 /*
+ * btree_rv_key_type_undoredo_update () - Recover the key domain in the root header, for undo and redo
+ *   return: int
+ *   recv(in): Recovery structure
+ *
+ * Note: Only the packed key domain is replaced. The rest of the header (node level, max key length and the others)
+ *	 keeps what later changes left, which a whole header image would undo.
+ */
+int
+btree_rv_key_type_undoredo_update (THREAD_ENTRY * thread_p, LOG_RCV * recv)
+{
+  RECDES rec;
+  const int fixed_size = (int) offsetof (BTREE_ROOT_HEADER, packed_key_domain);
+
+  if (spage_get_record (thread_p, recv->pgptr, HEADER, &rec, PEEK) != S_SUCCESS)
+    {
+      assert (false);
+      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  /* the key domain keeps its packed length, so the header record keeps its length */
+  if (rec.length != fixed_size + recv->length)
+    {
+      assert (false);
+      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  memcpy (rec.data + fixed_size, recv->data, recv->length);
+  pgbuf_set_dirty (thread_p, recv->pgptr, DONT_FREE);
+
+  return NO_ERROR;
+}
+
+/*
  * btree_rv_ovfid_dump () -
  *   return:
  *   length(in):
@@ -26741,6 +26883,7 @@ btree_get_next_node_info (THREAD_ENTRY * thread_p, BTID * btid, BTREE_NODE_SCAN 
 
       pr_clear_value (node_info[BTREE_NODE_INFO_FIRST_KEY]);
       pr_clone_value (&key_value, node_info[BTREE_NODE_INFO_FIRST_KEY]);
+      btree_node_info_key_takes_any_length (node_info[BTREE_NODE_INFO_FIRST_KEY]);
       btree_clear_key_value (&clear_key, &key_value);
 
       /* Get last key */
@@ -26756,6 +26899,7 @@ btree_get_next_node_info (THREAD_ENTRY * thread_p, BTID * btid, BTREE_NODE_SCAN 
 
       pr_clear_value (node_info[BTREE_NODE_INFO_LAST_KEY]);
       pr_clone_value (&key_value, node_info[BTREE_NODE_INFO_LAST_KEY]);
+      btree_node_info_key_takes_any_length (node_info[BTREE_NODE_INFO_LAST_KEY]);
       btree_clear_key_value (&clear_key, &key_value);
     }
   else
@@ -36818,9 +36962,12 @@ btree_fix_root_for_delete (THREAD_ENTRY * thread_p, BTID * btid, BTID_INT * btid
 	  key_size = CAST_BUFLEN (delete_helper->buffered_key->endptr - delete_helper->buffered_key->ptr);
 	}
 
-      /* Read key. */
-      error_code = pr_type->index_readval (delete_helper->buffered_key, key, btid_int->key_type, key_size,
-					   false /* not copy */ , NULL, 0);
+      /* Read key. A key from the log is only searched for, and a rollback can narrow a fixed NUMERIC key domain
+       * after the key was logged (vacuum reads the key of a rolled back insert), so it reads in the non-leaf domain. */
+      error_code =
+	pr_type->index_readval (delete_helper->buffered_key, key,
+				(pr_type->id == DB_TYPE_NUMERIC) ? btid_int->nonleaf_key_type : btid_int->key_type,
+				key_size, false /* not copy */ , NULL, 0);
       if (error_code != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
