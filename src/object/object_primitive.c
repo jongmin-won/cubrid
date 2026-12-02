@@ -7678,6 +7678,7 @@ pr_midxkey_compare_element (char *mem1, char *mem2, TP_DOMAIN * dom1, TP_DOMAIN 
   DB_VALUE val1, val2;
   bool error = false;
   OR_BUF buf_val1, buf_val2;
+  TP_DOMAIN *read_dom1, *read_dom2;
   bool comparable = true;
 
   if (dom1->is_desc != dom2->is_desc)
@@ -7692,13 +7693,18 @@ pr_midxkey_compare_element (char *mem1, char *mem2, TP_DOMAIN * dom1, TP_DOMAIN 
   db_make_null (&val1);
   db_make_null (&val2);
 
-  if (dom1->type->index_readval (&buf_val1, &val1, dom1, -1, false, NULL, 0) != NO_ERROR)
+  /* a NUMERIC keeps its digits and scale in its disk header, so the float domain reads one an index key domain
+   * narrowed by a rollback no longer fits */
+  read_dom1 = (TP_DOMAIN_TYPE (dom1) == DB_TYPE_NUMERIC) ? &tp_Numeric_domain : dom1;
+  read_dom2 = (TP_DOMAIN_TYPE (dom2) == DB_TYPE_NUMERIC) ? &tp_Numeric_domain : dom2;
+
+  if (dom1->type->index_readval (&buf_val1, &val1, read_dom1, -1, false, NULL, 0) != NO_ERROR)
     {
       error = true;
       goto clean_up;
     }
 
-  if (dom2->type->index_readval (&buf_val2, &val2, dom2, -1, false, NULL, 0) != NO_ERROR)
+  if (dom2->type->index_readval (&buf_val2, &val2, read_dom2, -1, false, NULL, 0) != NO_ERROR)
     {
       error = true;
       goto clean_up;

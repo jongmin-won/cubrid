@@ -569,6 +569,8 @@ struct log_tdes
 
   bool has_supplemental_log;	/* Checks if supplemental log has been appended within the transaction */
 
+  bool has_widened_key_type;	/* an index key domain was widened in the root header (xbtree_change_key_type) */
+
   char *ddl_sql_user_text;	/* SQL user text for the transaction */
 
   // *INDENT-OFF*
