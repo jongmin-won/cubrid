@@ -1886,6 +1886,11 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
     {
       /* what runs after a commit or a rollback is another statement, even in the same procedure */
       passed.statement = 0;
+      if (tdes->running_procedures > 0)
+	{
+	  /* a procedure that goes on has every privilege decided again when it uses it */
+	  passed.privileges.clear ();
+	}
     }
   /* *INDENT-ON* */
   tdes->passed_number++;
@@ -1998,6 +2003,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->privileges_reduced = false;
   tdes->passed.clear ();
   tdes->passed_number = 1;
+  tdes->running_procedures = 0;
   tdes->client_statement = 0;
 
   tdes->num_log_records_written = 0;

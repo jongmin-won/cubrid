@@ -49,6 +49,7 @@ bool privilege_note_passed (THREAD_ENTRY *thread_p, int n_privileges, const xasl
 INT64 privilege_get_passed_number (THREAD_ENTRY *thread_p);
 bool privilege_is_passed (THREAD_ENTRY *thread_p, int n_privileges, const xasl_privilege *privileges, INT64 *number);
 void privilege_forget_rolled_back (LOG_TDES *tdes, const LOG_LSA *savept_lsa);
+void privilege_count_procedure (THREAD_ENTRY *thread_p, bool is_start);
 int privilege_check (THREAD_ENTRY *thread_p, int n_privileges, const xasl_privilege *privileges, bool *has_privileges);
 int privilege_check_list (THREAD_ENTRY *thread_p, int n_privileges, const xasl_privilege *privileges, bool *is_kept);
 int privilege_get_granted (THREAD_ENTRY *thread_p, const OID *user, int type, const OID *object, int *bits);

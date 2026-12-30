@@ -250,7 +250,6 @@ static const OID *do_get_internal_lob_update_class_oid (PT_NODE * statement);
 static int get_dblink_password_encrypt (const char *passwd, DB_VALUE * encrypt_val);
 static int get_dblink_password_decrypt (const char *passwd_cipher, DB_VALUE * decrypt_val);
 static MOP server_find (PT_NODE * node_server, PT_NODE * node_owner);
-static MOP server_find_by_name (const char *name);
 
 static int do_supplemental_statement (PARSER_CONTEXT * parser, PT_NODE * statement,
 				      RESERVED_CLASS_INFO_LIST & reserved_cls_info, OID * reserved_oid);
@@ -6790,7 +6789,6 @@ static DB_TRIGGER_STATUS convert_misc_to_tr_status (const PT_MISC_TYPE pt_status
 static int convert_speclist_to_objlist (DB_OBJLIST ** triglist, PT_NODE * specnode);
 static int check_trigger (DB_TRIGGER_EVENT event, PT_DO_FUNC * do_func, PARSER_CONTEXT * parser, PT_NODE * statement);
 static int check_merge_trigger (PT_DO_FUNC * do_func, PARSER_CONTEXT * parser, PT_NODE * statement);
-static int do_check_unsent_privileges (PARSER_CONTEXT * parser);
 static char **find_update_columns (int *count_ptr, PT_NODE * statement);
 static void get_activity_info (PARSER_CONTEXT * parser, DB_TRIGGER_ACTION * type, const char **source,
 			       PT_NODE * statement, PT_NODE * create, int text_start, int text_end);
@@ -17322,140 +17320,6 @@ do_discard_select_result (PARSER_CONTEXT * parser, PT_NODE * statement)
 }
 
 /*
- * do_note_procedure () - add the EXECUTE of the stored procedures that a statement calls to its list, which the
- *			  generation of its plans would add only to the plans
- *   return: node
- */
-static PT_NODE *
-do_note_procedure (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
-{
-  int error;
-  MOP procedure = NULL;
-
-  if (node->node_type != PT_METHOD_CALL || PT_IS_METHOD (node))
-    {
-      return node;
-    }
-
-  error = jsp_check_call_privilege (parser, node, &procedure);
-  if (error == NO_ERROR)
-    {
-      error = jsp_note_execute_privilege (parser, procedure);
-    }
-  if (error == NO_ERROR)
-    {
-      return node;
-    }
-  if (error == ER_SP_NOT_EXIST || error == ER_AU_EXECUTE_FAILURE)
-    {
-      /* reported when the call is reached, which a value that is not evaluated never is */
-      er_clear ();
-    }
-  else
-    {
-      *continue_walk = PT_STOP_WALK;
-    }
-  return node;
-}
-
-/*
- * do_check_unsent_privileges () - have the server decide the list of a statement before its plan is sent: its own triggers
- *				   run first, or no plan is sent as the query is false at compile time
- *   return: error code, ER_QPROC_INVALID_XASLNODE if it refuses
- */
-static int
-do_check_unsent_privileges (PARSER_CONTEXT * parser)
-{
-  return pt_is_action_checked (parser) ? NO_ERROR : query_check_privileges (parser->privileges);
-}
-
-/*
- * do_note_procedures () - add the EXECUTE of the stored procedures that a statement calls to its list
- *   return: error code
- */
-static int
-do_note_procedures (PARSER_CONTEXT * parser, PT_NODE * statement)
-{
-  er_clear ();
-  (void) parser_walk_tree (parser, statement, do_note_procedure, NULL, NULL, NULL);
-  return er_errid ();
-}
-
-/*
- * do_note_evaluated_query () - add what a query of an expression that the client evaluates needs to the list
- *   return: node
- */
-static PT_NODE *
-do_note_evaluated_query (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
-{
-  if (PT_IS_QUERY_NODE_TYPE (node->node_type) || node->node_type == PT_INSERT)
-    {
-      PT_NODE *query = pt_translate_query_to_evaluate (parser, parser_copy_tree (parser, node));
-
-      if (query != NULL)
-	{
-	  (void) do_note_procedures (parser, query);
-	  parser_free_tree (parser, query);
-	}
-      if (query == NULL || pt_has_error (parser))
-	{
-	  /* reported when the query is reached, which one that is not evaluated never is */
-	  pt_reset_error (parser);
-	}
-      er_clear ();
-      *continue_walk = PT_LIST_WALK;
-      return node;
-    }
-  *continue_walk = PT_CONTINUE_WALK;
-  if (!parser->flag.is_evaluating_trigger_expression && node->node_type == PT_METHOD_CALL && !PT_IS_METHOD (node)
-      && node->info.method_call.call_or_expr != PT_IS_CALL_STMT)
-    {
-      /* pt_evaluate_tree () calls it only in a trigger, and does not evaluate its arguments either */
-      *continue_walk = PT_LIST_WALK;
-      return node;
-    }
-  return do_note_procedure (parser, node, arg, continue_walk);
-}
-
-/*
- * do_note_evaluated_privileges () - add the privileges of the queries and the procedures in the expressions of a statement
- *				     that the client evaluates to its list. They are translated only when they are reached,
- *				     and the privileges of a statement are decided when it starts
- *   return: none
- *   parser(in): with the list of the statement
- *   statement(in): compiled
- *   is_trigger(in): whether it is the condition or the action of a trigger
- */
-void
-do_note_evaluated_privileges (PARSER_CONTEXT * parser, PT_NODE * statement, bool is_trigger)
-{
-  const bool save_is_evaluating = parser->flag.is_evaluating_trigger_expression;
-  const bool save_skip_auto_parameterize = parser->flag.is_skip_auto_parameterize;
-  const unsigned save_view_has_sp_call = parser->flag.view_has_sp_call;
-
-  if (pt_has_error (parser)
-      || (statement->node_type != PT_EVALUATE && statement->node_type != PT_SET_SESSION_VARIABLES
-	  && statement->node_type != PT_METHOD_CALL))
-    {
-      return;
-    }
-
-  parser->flag.is_evaluating_trigger_expression = is_trigger;
-  parser->flag.is_skip_auto_parameterize = 1;
-  if (statement->node_type == PT_METHOD_CALL)
-    {
-      (void) parser_walk_tree (parser, statement->info.method_call.arg_list, do_note_evaluated_query, NULL, NULL, NULL);
-    }
-  else
-    {
-      (void) parser_walk_leaves (parser, statement, do_note_evaluated_query, NULL, NULL, NULL);
-    }
-  parser->flag.is_evaluating_trigger_expression = save_is_evaluating;
-  parser->flag.is_skip_auto_parameterize = save_skip_auto_parameterize;
-  parser->flag.view_has_sp_call = save_view_has_sp_call;
-}
-
-/*
  * do_select_internal() - do_insert internal routine
  *   return: Error code
  *   parser(in/out): Parser context
@@ -20987,176 +20851,6 @@ merge_at_server (PARSER_CONTEXT * parser, PT_NODE * statement, bool * parser_err
     }
 
   return (error < NO_ERROR) ? error : count;
-}
-
-/*
- * do_note_object_variable () - parser_walk_tree () function: add the class of each object a path of a session variable
- *				or a trigger's object goes through
- */
-static PT_NODE *
-do_note_object_variable (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
-{
-  PT_PRIVILEGE_LIST **list = (PT_PRIVILEGE_LIST **) arg;
-  PT_NODE *const path = node;
-  PT_NODE *root = node;
-
-  if (node->node_type != PT_DOT_)
-    {
-      return node;
-    }
-  while (root != NULL && root->node_type == PT_DOT_)
-    {
-      root = root->info.dot.arg1;
-    }
-  if (root == NULL || root->node_type != PT_NAME
-      || (root->info.name.meta_class != PT_PARAMETER && root->info.name.meta_class != PT_TRIGGER_OID))
-    {
-      return node;
-    }
-  *continue_walk = PT_LIST_WALK;
-
-  if (*list == NULL)
-    {
-      *list = pt_copy_privilege_list (parser, parser->privileges);
-    }
-  /* *INDENT-OFF* */
-  auto note_object = [&] (PT_NODE *object)
-    {
-      DB_VALUE value;
-      DB_OBJECT *class_object;
-      int save;
-
-      db_make_null (&value);
-      AU_SAVE_AND_DISABLE (save);
-      (void) pt_eval_path_expr (parser, object, &value);
-      AU_RESTORE (save);
-      if (DB_VALUE_TYPE (&value) == DB_TYPE_OBJECT && db_get_object (&value) != NULL
-	  && (class_object = db_get_class (db_get_object (&value))) != NULL)
-	{
-	  PT_PRIVILEGE_LIST *privileges = parser->privileges;
-
-	  parser->privileges = *list;
-	  mq_note_row_privileges (parser, class_object, DB_AUTH_SELECT, 0, NULL);
-	  parser->privileges = privileges;
-	}
-      db_value_clear (&value);
-    };
-  /* *INDENT-ON* */
-
-  for (; node->node_type == PT_DOT_; node = node->info.dot.arg1)
-    {
-      note_object (node->info.dot.arg1);
-    }
-  if (root->info.name.meta_class == PT_TRIGGER_OID && root->info.name.original != NULL
-      && root->info.name.original[0] != '\0')
-    {
-      /* the name of a trigger object holds the first column of the path */
-      PT_NODE object = *root;
-
-      object.info.name.original = "";
-      note_object (&object);
-    }
-  return path;
-}
-
-/*
- * do_find_named_privileges () - make the list of a statement that the client checks name the classes, the views and the
- *				 servers that have the names now, as the execution of the statement finds them
- *   return: error code
- *   list(in/out):
- */
-static int
-do_find_named_privileges (PT_PRIVILEGE_LIST * list)
-{
-  for (PT_PRIVILEGE * privilege = list != NULL ? list->first : NULL; privilege != NULL; privilege = privilege->next)
-    {
-      DB_OBJECT *object;
-
-      if (privilege->name == NULL)
-	{
-	  continue;
-	}
-      object = privilege->kind == PT_PRIVILEGE_SERVER ? server_find_by_name (privilege->name)
-	: db_find_class (privilege->name);
-      if (object == NULL)
-	{
-	  if (er_errid () == ER_LC_UNKNOWN_CLASSNAME)
-	    {
-	      /* the execution reports it */
-	      er_clear ();
-	      continue;
-	    }
-	  return er_errid ();
-	}
-      if (!ws_is_same_object (object, privilege->object))
-	{
-	  privilege->object = object;
-	  list->passed_in = 0;
-	}
-    }
-  return NO_ERROR;
-}
-
-/*
- * do_check_statement_privileges () - before a statement runs without a plan of its own, have the server decide its
- *				      privileges
- *   return: error code, ER_QPROC_INVALID_XASLNODE if it refuses
- *   parser(in): with the list of the statement
- *   statement(in):
- *   checked(out): NULL unless it is the action or the condition of a trigger, the list that was decided, to give back
- *		   with pt_free_privilege_list () when it is not that of the parser
- */
-int
-do_check_statement_privileges (PARSER_CONTEXT * parser, PT_NODE * statement, PT_PRIVILEGE_LIST ** checked)
-{
-  PT_PRIVILEGE_LIST *with_objects = NULL;
-
-  if (statement->xasl_id != NULL)
-    {
-      return NO_ERROR;
-    }
-
-  if (pt_is_checked_by_client (statement))
-    {
-      int error = query_refresh_privileges ();
-      if (error == NO_ERROR)
-	{
-	  error = pt_check_ddl_privileges (parser, statement);
-	}
-      if (error == NO_ERROR)
-	{
-	  error = do_find_named_privileges (parser->privileges);
-	}
-      if (error != NO_ERROR)
-	{
-	  return error;
-	}
-    }
-
-  if ((statement->node_type == PT_INSERT || statement->node_type == PT_UPDATE || statement->node_type == PT_DELETE
-       || statement->node_type == PT_MERGE) && !query_is_list_passed (parser->privileges))
-    {
-      int error = do_note_procedures (parser, statement);
-      if (error != NO_ERROR)
-	{
-	  return error;
-	}
-    }
-
-  (void) parser_walk_tree (parser, statement, do_note_object_variable, &with_objects, NULL, NULL);
-  if (checked != NULL)
-    {
-      *checked = with_objects != NULL ? with_objects : parser->privileges;
-      return query_check_privileges (*checked);
-    }
-  if (with_objects != NULL)
-    {
-      int error = query_check_privileges (with_objects);
-
-      pt_free_privilege_list (parser, with_objects);
-      return error;
-    }
-  return query_check_privileges (parser->privileges);
 }
 
 /*
@@ -26700,7 +26394,7 @@ do_get_server_name (PARSER_CONTEXT * parser, DB_OBJECT * server_object)
 /*
  * server_find_by_name () - server_find () with a name of do_get_server_name ()
  */
-static MOP
+MOP
 server_find_by_name (const char *name)
 {
   const char *server_name = strchr (name, '.') + 1;

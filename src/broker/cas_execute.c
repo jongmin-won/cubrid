@@ -197,6 +197,9 @@ static DB_DOMAIN *column_domain (DB_QUERY_TYPE * col, const T_QUERY_RESULT * q_r
 static bool column_types_vary (const T_QUERY_RESULT * q_result, T_BROKER_VERSION client_version);
 static void note_internal_lob_upload_tokens (T_SRV_HANDLE * srv_handle, DB_VALUE * values, int count);
 static void keep_internal_lob_uploads_for_retry (T_SRV_HANDLE * srv_handle);
+static void leave_no_row_count (const T_SRV_HANDLE * srv_handle, int row_count, bool is_retry);
+static void keep_row_count_for_retry (const char *sql_stmt, int flag);
+static bool take_row_count_for_retry (const T_SRV_HANDLE * srv_handle, int *row_count);
 static int check_internal_lob_content_binds (DB_SESSION * session, int stmt_id, int num_bind, void **argv,
 					     DB_VALUE * values);
 static INT64 internal_lob_upload_token (DB_VALUE * value);
@@ -1988,10 +1991,13 @@ prepare_result_set:
       hm_stmt_cache_record (sql_stmt, stmt_cache_variant ((char) flag, auto_commit_mode), session);
     }
 
+  keep_row_count_for_retry (sql_stmt, flag);
+
   return srv_h_id;
 
 prepare_error:
   NET_BUF_ERR_SET (net_buf);
+  ux_forget_row_count_for_retry ();
 
   if (auto_commit_mode == TRUE)
     {
@@ -2292,6 +2298,9 @@ int
 ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row, int argc, void **argv,
 	    T_NET_BUF * net_buf, T_REQ_INFO * req_info, CACHE_TIME * clt_cache_time, int *clt_cache_reusable)
 {
+  const int row_count = db_get_row_count_cache ();
+  int row_count_to_read = row_count;
+  const bool is_retry = take_row_count_for_retry (srv_handle, &row_count_to_read);
   int err_code;
   DB_VALUE *value_list = NULL;
   int num_bind = 0;
@@ -2487,6 +2496,10 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
       goto execute_error;
     }
 
+  if (is_retry)
+    {
+      db_update_row_count_cache (row_count_to_read);
+    }
   hm_set_current_srv_handle (srv_handle->id);
   n = db_execute_and_keep_statement (session, stmt_id, &result);
   hm_set_current_srv_handle (-1);
@@ -2680,6 +2693,7 @@ execute_error:
   reset_optimization_level_as_saved ();
   ux_stream_give_up_after_error ();
   keep_internal_lob_uploads_for_retry (srv_handle);
+  leave_no_row_count (srv_handle, row_count, is_retry);
 
   if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
     {
@@ -2708,6 +2722,9 @@ int
 ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row, int argc, void **argv,
 		T_NET_BUF * net_buf, T_REQ_INFO * req_info, CACHE_TIME * clt_cache_time, int *clt_cache_reusable)
 {
+  const int row_count = db_get_row_count_cache ();
+  int row_count_to_read = row_count;
+  const bool is_retry = take_row_count_for_retry (srv_handle, &row_count_to_read);
   int err_code;
   DB_VALUE *value_list = NULL;
   int num_bind = 0;
@@ -2895,6 +2912,10 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 	  goto execute_all_error;
 	}
 
+      if (is_retry && is_first_stmt)
+	{
+	  db_update_row_count_cache (row_count_to_read);
+	}
       hm_set_current_srv_handle (srv_handle->id);
       SQL_LOG2_EXEC_BEGIN (as_info->cur_sql_log2, stmt_id);
       n = db_execute_and_keep_statement (session, stmt_id, &result);
@@ -3130,6 +3151,7 @@ execute_all_error:
 
   ux_stream_give_up_after_error ();
   keep_internal_lob_uploads_for_retry (srv_handle);
+  leave_no_row_count (srv_handle, row_count, is_retry);
 
   if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
     {
@@ -3164,6 +3186,9 @@ int
 ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row, int argc, void **argv,
 		 T_NET_BUF * net_buf, T_REQ_INFO * req_info, CACHE_TIME * clt_cache_time, int *clt_cache_reusable)
 {
+  const int row_count = db_get_row_count_cache ();
+  int row_count_to_read = row_count;
+  const bool is_retry = take_row_count_for_retry (srv_handle, &row_count_to_read);
   int err_code;
   DB_VALUE *value_list = NULL, *out_vals;
   int num_bind = 0;
@@ -3235,6 +3260,10 @@ ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max
 
   stmt_id = srv_handle->q_result->stmt_id;
 
+  if (is_retry)
+    {
+      db_update_row_count_cache (row_count_to_read);
+    }
   hm_set_current_srv_handle (srv_handle->id);
   jsp_set_prepare_call ();
   n = db_execute_and_keep_statement (session, stmt_id, &result);
@@ -3369,6 +3398,7 @@ execute_error:
   NET_BUF_ERR_SET (net_buf);
   srv_handle->prepare_flag &= ~CCI_PREPARE_XASL_CACHE_PINNED;
   keep_internal_lob_uploads_for_retry (srv_handle);
+  leave_no_row_count (srv_handle, row_count, is_retry);
   if (value_list)
     {
       for (i = 0; i < num_bind; i++)
@@ -4072,6 +4102,7 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
        * can report 0 on this path, and qr_exec_error_tier() expects a genuine error code. */
       if (err_code < 0)
 	{
+	  db_update_row_count_cache (-1);
 	  failed_rows++;
 	  if (qr_rep_err == 0)
 	    {
@@ -5101,6 +5132,85 @@ keep_internal_lob_uploads_for_retry (T_SRV_HANDLE * srv_handle)
       FREE_MEM (srv_handle->internal_lob_upload_tokens);
       srv_handle->internal_lob_upload_token_count = 0;
     }
+}
+
+/* An execution of a prepared statement that ends in an error leaves no row count, wherever it failed.
+ *
+ * On CAS_ER_STMT_POOLING the driver prepares the text again with CCI_PREPARE_XASL_CACHE_PINNED and runs it, once, without
+ * showing the refused attempt. That execution reads the row count the refused one started with, noted here with its
+ * text, when it starts to run. A request other than that PREPARE, a close of a statement and that execution forgets it,
+ * and so does the end of the connection. */
+static int row_count_before_retry;
+static char *sql_stmt_to_retry = NULL;
+static bool is_retry_prepared = false;
+
+/*
+ * leave_no_row_count () - the row count after an execution that ended in an error
+ *   return: void
+ *   srv_handle(in):
+ *   row_count(in): the row count the execution started with
+ *   is_retry(in): true if the driver prepared the handle to run a refused execution again
+ */
+static void
+leave_no_row_count (const T_SRV_HANDLE * srv_handle, int row_count, bool is_retry)
+{
+  db_update_row_count_cache (-1);
+  if (err_info.err_number == CAS_ER_STMT_POOLING && !is_retry)
+    {
+      ux_forget_row_count_for_retry ();
+      ALLOC_COPY_STRLEN (sql_stmt_to_retry, srv_handle->sql_stmt);
+      row_count_before_retry = row_count;
+    }
+}
+
+/*
+ * keep_row_count_for_retry () - keep the noted row count for the statement a PREPARE compiled, if the driver prepared
+ *				 the refused text again
+ *   return: void
+ *   sql_stmt(in): the text of the PREPARE
+ *   flag(in): its flags
+ */
+static void
+keep_row_count_for_retry (const char *sql_stmt, int flag)
+{
+  if ((flag & CCI_PREPARE_XASL_CACHE_PINNED) && sql_stmt_to_retry != NULL && strcmp (sql_stmt_to_retry, sql_stmt) == 0)
+    {
+      is_retry_prepared = true;
+    }
+  else
+    {
+      ux_forget_row_count_for_retry ();
+    }
+}
+
+/*
+ * take_row_count_for_retry () - the row count an execution reads when it starts to run
+ *   return: true if the driver prepared the handle to run a refused execution again
+ *   srv_handle(in):
+ *   row_count(in/out): the row count the refused execution started with, if this execution runs it again
+ */
+static bool
+take_row_count_for_retry (const T_SRV_HANDLE * srv_handle, int *row_count)
+{
+  bool is_retry = (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED) != 0;
+
+  if (is_retry && is_retry_prepared && strcmp (sql_stmt_to_retry, srv_handle->sql_stmt) == 0)
+    {
+      *row_count = row_count_before_retry;
+    }
+  ux_forget_row_count_for_retry ();
+  return is_retry;
+}
+
+/*
+ * ux_forget_row_count_for_retry () - forget the row count noted for the driver to run a refused execution again
+ *   return: void
+ */
+void
+ux_forget_row_count_for_retry (void)
+{
+  FREE_MEM (sql_stmt_to_retry);
+  is_retry_prepared = false;
 }
 
 int

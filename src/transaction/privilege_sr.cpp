@@ -1126,6 +1126,21 @@ privilege_forget_rolled_back (LOG_TDES *tdes, const LOG_LSA *savept_lsa)
 }
 
 /*
+ * privilege_count_procedure () - count a stored procedure of the transaction that starts or ends. While one runs, the
+ *				  end of the transaction drops what the connection passed (logtb_clear_tdes ())
+ */
+void
+privilege_count_procedure (THREAD_ENTRY *thread_p, bool is_start)
+{
+  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
+
+  if (tdes != NULL)
+    {
+      (void) ATOMIC_INC_32 (&tdes->running_procedures, is_start ? 1 : -1);
+    }
+}
+
+/*
  * privilege_check () - whether the users have the privileges of a list now, whatever the isolation level
  *   return: error code
  *   has_privileges(out):

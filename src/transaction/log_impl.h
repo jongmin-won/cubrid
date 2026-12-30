@@ -690,6 +690,7 @@ struct log_tdes
   bool privileges_reduced;	/* its commit moves the reduction number (privilege_sr.hpp) */
     std::vector < passed_privileges > passed;	/* one for each level of the client statements that run */
   INT64 passed_number;		/* moves when what passed stops counting (privilege_get_passed_number ()) */
+  int running_procedures;	/* the stored procedures of the transaction that have not ended (cubpl::executor) */
   INT64 client_statement;	/* the client statement the running request belongs to, 0 for none */
 
   bool block_global_oldest_active_until_commit;

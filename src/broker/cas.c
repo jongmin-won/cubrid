@@ -606,6 +606,8 @@ extern FN_RETURN cas_main_fn_ret;
 static void
 cas_cleanup_session (void)
 {
+  ux_forget_row_count_for_retry ();
+
   if (!is_xa_prepared ())
     {
       if (ux_end_tran (CCI_TRAN_ROLLBACK, false, true) < 0)
@@ -1364,6 +1366,10 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
   er_stmt_fail_begin (&stmt_fail_saved);
   ws_free_deferred_objects ();
   ux_reset_executed ();
+  if (func_code != CAS_FC_PREPARE && func_code != CAS_FC_CLOSE_REQ_HANDLE && func_code != CAS_FC_EXECUTE)
+    {
+      ux_forget_row_count_for_retry ();
+    }
   user_change_count = au_get_user_change_count ();
   fn_ret = (*server_fn) (sock_fd, argc, argv, net_buf, req_info);
   if (fn_ret == FN_KEEP_CONN)

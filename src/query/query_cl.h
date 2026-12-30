@@ -35,6 +35,7 @@ struct xasl_stream;
 
 extern int query_get_granted_privileges (DB_OBJECT_TYPE type, MOP object, unsigned int *bits);
 extern int query_is_passed (DB_OBJECT_TYPE type, MOP object, unsigned int auth, bool * is_passed);
+extern int query_flush_privileges (void);
 extern bool query_is_list_passed (const PT_PRIVILEGE_LIST * list);
 extern int query_check_privileges (PT_PRIVILEGE_LIST * list);
 extern bool query_is_refused (int error);
