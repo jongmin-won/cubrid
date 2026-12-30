@@ -346,6 +346,9 @@ static PT_NODE *mq_resolve_insert_statement (PARSER_CONTEXT * parser, PT_NODE * 
 static PT_NODE *mq_translate_insert (PARSER_CONTEXT * parser, PT_NODE * insert_statement);
 static PT_NODE *mq_translate_delete (PARSER_CONTEXT * parser, PT_NODE * delete_statement);
 static void mq_check_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement);
+static PT_NODE *mq_get_path_views (PARSER_CONTEXT * parser, const PT_NODE * class_spec, PT_NODE * views);
+static int mq_check_merge_select_authorization (PARSER_CONTEXT * parser, PT_NODE * merge_statement,
+						DB_OBJECT * into_class);
 static PT_NODE *mq_translate_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement);
 static void mq_push_paths_select (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * spec);
 static PT_NODE *mq_check_rewrite_select (PARSER_CONTEXT * parser, PT_NODE * select_statement);
@@ -3161,6 +3164,15 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
       if (!is_only_spec)
 	{
 	  return NON_PUSHABLE;
+	}
+
+      /* The target of a MERGE is joined with the source. A view that limits its rows would count the rows of the join
+       * there, and rows that the view does not show would be changed. */
+      if (mainquery->node_type == PT_MERGE && pt_has_inst_or_orderby_num_in_where (parser, subquery))
+	{
+	  PT_ERRORmf (parser, class_spec, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_VCLASS_NOT_UPDATABLE,
+		      db_get_class_name (class_->info.name.db_object));
+	  return HAS_ERROR;
 	}
 
       /* The subquery drops leading rows by its own numbering ('LIMIT n, m' without ORDER BY becomes such terms of its
@@ -9980,6 +9992,137 @@ mq_check_merge_derived_target (PARSER_CONTEXT * parser, PT_NODE * statement)
 }
 
 /*
+ * mq_check_merge_select_authorization() - check that the current user can read what a MERGE names itself
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   parser(in):
+ *   merge_statement(in): its INTO clause is translated already and its USING clause is not
+ *   into_class(in): the class or the view the INTO clause names
+ *
+ * Note: The SELECT made from the MERGE is translated with the authorization check off, as it reads the classes under
+ *       the views. A subquery of the MERGE is checked when it is translated, so what is left is the target, the
+ *       source and the classes the source reaches by path expressions.
+ */
+static int
+mq_check_merge_select_authorization (PARSER_CONTEXT * parser, PT_NODE * merge_statement, DB_OBJECT * into_class)
+{
+  PT_NODE *using_spec = merge_statement->info.merge.using_clause;
+  PT_NODE *entity;
+  int error;
+
+  if (into_class != NULL)
+    {
+      error = db_check_authorization (into_class, DB_AUTH_SELECT);
+      if (error != NO_ERROR)
+	{
+	  PT_ERRORmf2 (parser, merge_statement->info.merge.into, MSGCAT_SET_PARSER_RUNTIME,
+		       MSGCAT_RUNTIME_IS_NOT_AUTHORIZED_ON, get_authorization_name (DB_AUTH_SELECT),
+		       db_get_class_name (into_class));
+	  return error;
+	}
+    }
+
+  if (using_spec == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  if (!PT_SPEC_IS_DERIVED (using_spec))
+    {
+      for (entity = using_spec->info.spec.flat_entity_list; entity != NULL; entity = entity->next)
+	{
+	  error = db_check_authorization (entity->info.name.db_object, DB_AUTH_SELECT);
+	  if (error != NO_ERROR)
+	    {
+	      PT_ERRORmf2 (parser, entity, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_IS_NOT_AUTHORIZED_ON,
+			   get_authorization_name (DB_AUTH_SELECT), db_get_class_name (entity->info.name.db_object));
+	      return error;
+	    }
+	}
+    }
+
+  return mq_check_authorization_path_entities (parser, using_spec, DB_AUTH_SELECT);
+}
+
+/*
+ * mq_get_path_views () - get the views that a spec reaches by path expressions
+ *   return: list of the names of the views, added to the given one
+ *   parser(in):
+ *   class_spec(in): the root of the paths
+ *   views(in): list to add to
+ */
+static PT_NODE *
+mq_get_path_views (PARSER_CONTEXT * parser, const PT_NODE * class_spec, PT_NODE * views)
+{
+  PT_NODE *path_spec, *entity;
+
+  for (path_spec = class_spec->info.spec.path_entities; path_spec != NULL; path_spec = path_spec->next)
+    {
+      for (entity = path_spec->info.spec.flat_entity_list; entity != NULL; entity = entity->next)
+	{
+	  if (mq_translatable_class (parser, entity))
+	    {
+	      views = parser_append_node (parser_copy_tree (parser, entity), views);
+	    }
+	}
+      views = mq_get_path_views (parser, path_spec, views);
+    }
+
+  return views;
+}
+
+/*
+ * mq_print_merge_views () - print the columns and the queries of the views that only the internal SELECT of a MERGE expands
+ *   return: the text, NULL when there is no such view
+ *   parser(in):
+ *   merge_statement(in): a translated MERGE
+ *   custom_print(in): print options to add
+ *
+ * Note: the text of a translated statement holds the queries of its views, and its plan is cached by that text. The views
+ *	 that USING names and those reached by path expressions are left to the internal SELECT, so the text of a MERGE
+ *	 only names them.
+ */
+char *
+mq_print_merge_views (PARSER_CONTEXT * parser, const PT_NODE * merge_statement, unsigned int custom_print)
+{
+  const PT_NODE *using_spec = merge_statement->info.merge.using_clause;
+  PT_NODE *views = NULL, *entity, *query;
+  unsigned int save_custom_print = parser->custom_print;
+  unsigned int save_dont_prt_long_string = parser->flag.dont_prt_long_string;
+  unsigned int save_print_type_ambiguity = parser->flag.print_type_ambiguity;
+  char *text = NULL;
+
+  if (using_spec != NULL)
+    {
+      if (!PT_SPEC_IS_DERIVED (using_spec))
+	{
+	  views = parser_copy_tree_list (parser, using_spec->info.spec.flat_entity_list);
+	}
+      views = mq_get_path_views (parser, using_spec, views);
+    }
+  views = mq_get_path_views (parser, merge_statement->info.merge.into, views);
+
+  /* a value in a view does not decide whether the statement can be prepared, so a long string is printed in full */
+  parser->flag.dont_prt_long_string = 0;
+  parser->custom_print |= custom_print;
+  for (entity = views; entity != NULL; entity = entity->next)
+    {
+      /* the statement reads the columns by name, and the query does not hold the names */
+      text = pt_append_string (parser, text, parser_print_tree_list (parser, mq_fetch_attributes (parser, entity)));
+      for (query = mq_fetch_subqueries (parser, entity, NULL); query != NULL; query = query->next)
+	{
+	  /* adds the values that decide the plan too, such as those of the client and of a dblink server */
+	  text = pt_append_string (parser, text, parser_print_tree (parser, query));
+	}
+    }
+  parser->custom_print = save_custom_print;
+  parser->flag.dont_prt_long_string = save_dont_prt_long_string;
+  parser->flag.print_type_ambiguity = save_print_type_ambiguity;
+  parser_free_tree (parser, views);
+
+  return text;
+}
+
+/*
  * mq_translate_merge() - leaf expansion or vclass/view expansion for merge
  *   return:
  *   parser(in):
@@ -9988,7 +10131,7 @@ mq_check_merge_derived_target (PARSER_CONTEXT * parser, PT_NODE * statement)
 static PT_NODE *
 mq_translate_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement)
 {
-  PT_NODE *from, *flat, *using_spec, *entity;
+  PT_NODE *from, *flat, *using_spec, *entity, *views;
   SEMANTIC_CHK_INFO sc_info = { NULL, NULL, 0, 0, 0, false, false, false };
   DB_AUTH auth = mq_get_statement_auth (merge_statement, NULL);
   DB_OBJECT *into_class = NULL;
@@ -10012,12 +10155,41 @@ mq_translate_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement)
 	{
 	  if (mq_translatable_class (parser, entity))
 	    {
+	      /* The view is expanded later, in the internal SELECT, and not at all when the plan is cached. Note it here,
+	       * so that the CAS does not keep the statement. */
+	      parser->flag.expanded_vclass = 1;
 	      mq_mark_sp_call (parser, mq_fetch_subqueries (parser, entity, NULL));
 	    }
 	}
     }
 
   merge_statement = mq_translate_tree (parser, merge_statement, from, NULL, auth);
+
+  if (merge_statement != NULL && !pt_has_error (parser)
+      && mq_check_merge_select_authorization (parser, merge_statement, into_class) != NO_ERROR)
+    {
+      return NULL;
+    }
+
+  if (merge_statement != NULL && !pt_has_error (parser))
+    {
+      /* the views reached by path expressions are expanded in the internal SELECT too */
+      views = mq_get_path_views (parser, merge_statement->info.merge.into, NULL);
+      if (merge_statement->info.merge.using_clause != NULL)
+	{
+	  views = mq_get_path_views (parser, merge_statement->info.merge.using_clause, views);
+	}
+      for (entity = views; entity != NULL; entity = entity->next)
+	{
+	  parser->flag.expanded_vclass = 1;
+	  mq_mark_sp_call (parser, mq_fetch_subqueries (parser, entity, NULL));
+	}
+      parser_free_tree (parser, views);
+      if (pt_has_error (parser))
+	{
+	  return NULL;
+	}
+    }
 
   if (merge_statement != NULL && into_class != NULL && merge_statement->info.merge.insert.value_clauses != NULL
       && PT_SPEC_IS_DERIVED (merge_statement->info.merge.into) && !pt_has_error (parser))
@@ -18686,9 +18858,12 @@ mq_is_real_class_of_vclass (PARSER_CONTEXT * parser, const PT_NODE * s_class, co
  *   check_where(in):
  *   object(in): an object to db_get all names from
  *   view_class(in):
+ *   call_functions(in): true to call the stored functions of the condition, which a MERGE does. If not, the condition
+ *                       is NULL outside a trigger, and the statement is refused.
  */
 int
-mq_evaluate_check_option (PARSER_CONTEXT * parser, PT_NODE * check_where, DB_OBJECT * object, PT_NODE * view_class)
+mq_evaluate_check_option (PARSER_CONTEXT * parser, PT_NODE * check_where, DB_OBJECT * object, PT_NODE * view_class,
+			  bool call_functions)
 {
   DB_VALUE bool_val;
   int error;
@@ -18700,7 +18875,9 @@ mq_evaluate_check_option (PARSER_CONTEXT * parser, PT_NODE * check_where, DB_OBJ
     {
       for (; check_where != NULL; check_where = check_where->next)
 	{
+	  parser->flag.is_evaluating_check_option = call_functions;
 	  error = mq_evaluate_expression (parser, check_where, &bool_val, object, view_class->info.name.spec_id);
+	  parser->flag.is_evaluating_check_option = 0;
 	  if (error < 0)
 	    {
 	      return error;
