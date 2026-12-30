@@ -608,18 +608,19 @@ static SYMBOL_INFO *pt_push_symbol_info (PARSER_CONTEXT * parser, PT_NODE * sele
 
 static void pt_pop_symbol_info (PARSER_CONTEXT * parser);
 
-static ACCESS_SPEC_TYPE *pt_make_class_access_spec (PARSER_CONTEXT * parser, PT_NODE * flat, DB_OBJECT * class_,
-						    TARGET_TYPE scan_type, ACCESS_METHOD access, INDX_INFO * indexptr,
-						    PRED_EXPR * where_key, PRED_EXPR * where_pred,
+static bool pt_is_read_privilege_listed (PARSER_CONTEXT * parser, PT_NODE * from, DB_OBJECT * class_,
+					 TARGET_TYPE scan_type);
+static ACCESS_SPEC_TYPE *pt_make_class_access_spec (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * flat,
+						    DB_OBJECT * class_, TARGET_TYPE scan_type, ACCESS_METHOD access,
+						    INDX_INFO * indexptr, PRED_EXPR * where_key, PRED_EXPR * where_pred,
 						    PRED_EXPR * where_range, REGU_VARIABLE_LIST attr_list_key,
 						    REGU_VARIABLE_LIST attr_list_pred,
 						    REGU_VARIABLE_LIST attr_list_rest,
-						    REGU_VARIABLE_LIST attr_list_range,
-						    OUTPTR_LIST * output_val_list, REGU_VARIABLE_LIST regu_val_list,
-						    HEAP_CACHE_ATTRINFO * cache_key, HEAP_CACHE_ATTRINFO * cache_pred,
-						    HEAP_CACHE_ATTRINFO * cache_rest, HEAP_CACHE_ATTRINFO * cache_range,
-						    ACCESS_SCHEMA_TYPE schema_type, DB_VALUE ** cache_recordinfo,
-						    REGU_VARIABLE_LIST reserved_val_list);
+						    REGU_VARIABLE_LIST attr_list_range, OUTPTR_LIST * output_val_list,
+						    REGU_VARIABLE_LIST regu_val_list, HEAP_CACHE_ATTRINFO * cache_key,
+						    HEAP_CACHE_ATTRINFO * cache_pred, HEAP_CACHE_ATTRINFO * cache_rest,
+						    HEAP_CACHE_ATTRINFO * cache_range, ACCESS_SCHEMA_TYPE schema_type,
+						    DB_VALUE ** cache_recordinfo, REGU_VARIABLE_LIST reserved_val_list);
 
 static ACCESS_SPEC_TYPE *pt_make_list_access_spec (XASL_NODE * xasl, ACCESS_METHOD access, INDX_INFO * indexptr,
 						   PRED_EXPR * where_pred, REGU_VARIABLE_LIST attr_list_pred,
@@ -4115,7 +4116,7 @@ pt_set_is_system_generated_stmt (PARSER_CONTEXT * parser, PT_NODE * tree, void *
  *   return:
  *   parser(in):
  *   tree(in):
- *   void_arg(in):
+ *   void_arg(out): the error of a stored procedure that cannot be called, found before the generation changes the tree
  *   continue_walk(in):
  */
 static PT_NODE *
@@ -4143,6 +4144,17 @@ pt_flush_class_and_null_xasl (PARSER_CONTEXT * parser, PT_NODE * tree, void *voi
 	    {
 	      tree->info.data_type.virt_object = entity->info.name.db_object;
 	    }
+	}
+    }
+  else if (tree->node_type == PT_METHOD_CALL)
+    {
+      int *error = (int *) void_arg;
+
+      *error = jsp_check_call_privilege (parser, tree, &tree->info.method_call.procedure);
+      if (*error != NO_ERROR)
+	{
+	  PT_ERRORc (parser, tree, er_msg ());
+	  *continue_walk = PT_STOP_WALK;
 	}
     }
 
@@ -4402,6 +4414,16 @@ pt_filter_pseudo_specs (PARSER_CONTEXT * parser, PT_NODE * spec)
       info.spec_parent = NULL;
       info.for_update = false;
       spec = parser_walk_tree (parser, spec, pt_flat_spec_pre, &info, pt_continue_walk, NULL);
+      if (spec != NULL && spec->info.spec.flat_entity_list == NULL)
+	{
+	  /* the tree may be planned again, do not leave an incomplete spec in it */
+	  if (!pt_has_error (parser))
+	    {
+	      PT_INTERNAL_ERROR (parser, "resolve dual");
+	    }
+	  parser_free_tree (parser, spec);
+	  return NULL;
+	}
     }
   return spec;
 }
@@ -4723,7 +4745,7 @@ pt_to_aggregate_node (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
 	  BTID *btid = NULL;
 	  bool need_unique_index;
 
-	  classop = sm_find_class (info->class_name);
+	  classop = info->class_;
 	  if (aggregate_list->function == PT_COUNT_STAR)
 	    {
 	      need_unique_index = true;
@@ -5577,7 +5599,7 @@ pt_to_aggregate (PARSER_CONTEXT * parser, PT_NODE * select_node, OUTPTR_LIST * o
 
 
   /* init */
-  info.class_name = NULL;
+  info.class_ = NULL;
   info.flag_agg_optimize = false;
   info.flag_agg_min_max_optimized = false;
 
@@ -5603,7 +5625,7 @@ pt_to_aggregate (PARSER_CONTEXT * parser, PT_NODE * select_node, OUTPTR_LIST * o
 	{
 	  if (from->info.spec.entity_name)
 	    {
-	      info.class_name = from->info.spec.entity_name->info.name.original;
+	      info.class_ = from->info.spec.flat_entity_list->info.name.db_object;
 	      info.flag_agg_optimize = true;
 	    }
 	}
@@ -5919,10 +5941,48 @@ pt_fill_in_attrid_array (REGU_VARIABLE_LIST attr_list, ATTR_ID * attr_array, int
 }
 
 /*
+ * pt_is_read_privilege_listed () - whether a class that a plan reads is in the privilege list of the statement
+ *   return: true if it is listed or if its privilege is never checked
+ *   parser(in):
+ *   from(in): the PT_SPEC being read
+ *   class_(in):
+ *   scan_type(in):
+ */
+static bool
+pt_is_read_privilege_listed (PARSER_CONTEXT * parser, PT_NODE * from, DB_OBJECT * class_, TARGET_TYPE scan_type)
+{
+  const char *class_name;
+
+  if (parser->privileges == NULL || !parser->privileges->is_collected || scan_type == TARGET_CLASS_ATTR
+      || pt_has_class_privilege (parser->privileges, class_))
+    {
+      return true;
+    }
+  class_name = db_get_class_name (class_);
+  if (class_name == NULL || strcmp (class_name, CT_DUAL_NAME) == 0)
+    {
+      /* a class that cannot be read is reported by the caller */
+      return true;
+    }
+
+  /* the spec that a path starts from decides for the whole path */
+  while (from != NULL && from->info.spec.path_conjuncts != NULL)
+    {
+      TABLE_INFO *parent = pt_find_table_info (from->info.spec.path_conjuncts->info.expr.arg1->info.name.spec_id,
+					       parser->symbols->table_info);
+
+      from = (parent != NULL) ? parent->class_spec : NULL;
+    }
+  return from != NULL && (from->info.spec.meta_class == PT_META_CLASS
+			  || (from->info.spec.auth_bypass_mask & DB_AUTH_SELECT) == DB_AUTH_SELECT);
+}
+
+/*
  * pt_make_class_access_spec () - Create an initialized
  *                                ACCESS_SPEC_TYPE TARGET_CLASS structure
  *   return:
  *   parser(in):
+ *   from(in): the PT_SPEC being read
  *   flat(in):
  *   class(in):
  *   scan_type(in):
@@ -5942,7 +6002,8 @@ pt_fill_in_attrid_array (REGU_VARIABLE_LIST attr_list, ATTR_ID * attr_array, int
  *   schema_type(in):
  */
 static ACCESS_SPEC_TYPE *
-pt_make_class_access_spec (PARSER_CONTEXT * parser, PT_NODE * flat, DB_OBJECT * class_, TARGET_TYPE scan_type,
+pt_make_class_access_spec (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * flat, DB_OBJECT * class_,
+			   TARGET_TYPE scan_type,
 			   ACCESS_METHOD access, INDX_INFO * indexptr, PRED_EXPR * where_key, PRED_EXPR * where_pred,
 			   PRED_EXPR * where_range, REGU_VARIABLE_LIST attr_list_key, REGU_VARIABLE_LIST attr_list_pred,
 			   REGU_VARIABLE_LIST attr_list_rest, REGU_VARIABLE_LIST attr_list_range,
@@ -5964,6 +6025,12 @@ pt_make_class_access_spec (PARSER_CONTEXT * parser, PT_NODE * flat, DB_OBJECT * 
     }
 
   assert (class_ != NULL);
+
+  if (!pt_is_read_privilege_listed (parser, from, class_, scan_type))
+    {
+      PT_INTERNAL_ERROR (parser, "a class is read without a listed privilege");
+      return NULL;
+    }
 
   if (locator_fetch_class (class_, DB_FETCH_READ) == NULL)
     {
@@ -17689,10 +17756,10 @@ pt_to_class_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * where_
 		}
 
 	      access =
-		pt_make_class_access_spec (parser, flat, class_->info.name.db_object, scan_type, access_method, NULL,
-					   NULL, where, NULL, NULL, regu_attributes_pred, regu_attributes_rest, NULL,
-					   output_val_list, regu_var_list, NULL, cache_pred, cache_rest,
-					   NULL, NO_SCHEMA, db_values_array_p, regu_attributes_reserved);
+		pt_make_class_access_spec (parser, spec, flat, class_->info.name.db_object, scan_type, access_method,
+					   NULL, NULL, where, NULL, NULL, regu_attributes_pred, regu_attributes_rest,
+					   NULL, output_val_list, regu_var_list, NULL, cache_pred, cache_rest, NULL,
+					   NO_SCHEMA, db_values_array_p, regu_attributes_reserved);
 
 	      if (access == NULL)
 		{
@@ -17763,7 +17830,7 @@ pt_to_class_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * where_
 
 	      index_info = pt_to_index_info (parser, class_->info.name.db_object, where, plan, index_pred);
 	      access =
-		pt_make_class_access_spec (parser, flat, class_->info.name.db_object, TARGET_CLASS, access_method,
+		pt_make_class_access_spec (parser, spec, flat, class_->info.name.db_object, TARGET_CLASS, access_method,
 					   index_info, NULL, where, NULL, NULL, NULL, NULL, NULL, output_val_list, NULL,
 					   NULL, NULL, NULL, NULL, NO_SCHEMA, db_values_array_p,
 					   regu_attributes_reserved);
@@ -17939,11 +18006,11 @@ pt_to_class_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * where_
 
 	      assert (index_info != NULL);
 	      access =
-		pt_make_class_access_spec (parser, flat, class_->info.name.db_object, TARGET_CLASS, ACCESS_METHOD_INDEX,
-					   index_info, where_key, where, where_range, regu_attributes_key,
-					   regu_attributes_pred, regu_attributes_rest, regu_attributes_range,
-					   output_val_list, regu_var_list, cache_key, cache_pred, cache_rest,
-					   cache_range, NO_SCHEMA, NULL, NULL);
+		pt_make_class_access_spec (parser, spec, flat, class_->info.name.db_object, TARGET_CLASS,
+					   ACCESS_METHOD_INDEX, index_info, where_key, where, where_range,
+					   regu_attributes_key, regu_attributes_pred, regu_attributes_rest,
+					   regu_attributes_range, output_val_list, regu_var_list, cache_key, cache_pred,
+					   cache_rest, cache_range, NO_SCHEMA, NULL, NULL);
 
 	      if (ipl_where_part)
 		{
@@ -21010,8 +21077,8 @@ pt_to_buildschema_proc (PARSER_CONTEXT * parser, PT_NODE * select_node)
     }
 
   xasl->spec_list =
-    pt_make_class_access_spec (parser, flat, flat->info.name.db_object, TARGET_CLASS, ACCESS_METHOD_SCHEMA, NULL, NULL,
-			       NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    pt_make_class_access_spec (parser, from, flat, flat->info.name.db_object, TARGET_CLASS, ACCESS_METHOD_SCHEMA, NULL,
+			       NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
 			       acces_schema_type, NULL, NULL);
 
   if (xasl->spec_list == NULL)
@@ -27108,15 +27175,20 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
 static void
 pt_check_dblink_dml_sink_in_trigger (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * target)
 {
+  int save;
+
   if (pt_has_error (parser) || !PT_DBLINK_DML_IS_SINK (target->info.spec.remote_server_name))
     {
       return;
     }
 
+  /* a row trigger runs with the authorization off, but its action is compiled with it on */
+  AU_SAVE_AND_ENABLE (save);
   if (pt_semantic_check (parser, statement) != statement && !pt_has_error (parser))
     {
       PT_INTERNAL_ERROR (parser, "remote DML sink: the check replaced the statement");
     }
+  AU_RESTORE (save);
 }
 
 /*
@@ -27794,6 +27866,12 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  xasl->class_oid_list[0] = insert->class_oid;
 	  xasl->class_locks[0] = (int) IX_LOCK;
 	  xasl->tcard_list[0] = XASL_CLASS_NO_TCARD;	/* init #pages */
+	}
+
+      if (parser->privileges != NULL && parser->privileges->is_collected
+	  && !pt_has_class_privilege (parser->privileges, class_obj))
+	{
+	  PT_INTERNAL_ERROR (parser, "a class is written without a listed privilege");
 	}
 
       assert (locator_is_class (class_obj, DB_FETCH_QUERY_READ) > 0);
@@ -31595,6 +31673,7 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
   PT_COLLECTED_CLASS_OIDS outer;
   bool class_oids_failed = false;
   bool nested = pt_Generating_xasl;
+  int call_error = NO_ERROR;
 
   assert (parser != NULL && node != NULL);
 
@@ -31611,7 +31690,7 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
 
   is_system_generated_stmt = node->flag.is_system_generated_stmt;
 
-  node = parser_walk_tree (parser, node, pt_flush_class_and_null_xasl, NULL, pt_set_is_system_generated_stmt,
+  node = parser_walk_tree (parser, node, pt_flush_class_and_null_xasl, &call_error, pt_set_is_system_generated_stmt,
 			   &is_system_generated_stmt);
   if (node != NULL)
     {
@@ -31620,8 +31699,12 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
 
   /* During the above parser_walk_tree the request to get a driver may cause a deadlock. We give up the following steps
    * and propagate the error messages */
-  if (parser->flag.abort || node == NULL)
+  if (parser->flag.abort || node == NULL || call_error != NO_ERROR)
     {
+      if (node != NULL)
+	{
+	  node->next = next;
+	}
       pt_Generating_xasl = nested;
       return NULL;
     }

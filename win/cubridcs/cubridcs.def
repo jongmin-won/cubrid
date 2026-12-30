@@ -471,6 +471,7 @@ EXPORTS
     util_log_write_errstr
     util_log_write_command
     au_login
+    au_get_user_change_count
     ml_ext_free
     ml_ext_add
     ml_size

@@ -881,6 +881,36 @@ xasl_stream_get_stmt_info (char *xasl_stream, xasl_stmt_info &stmt_info)
 }
 
 /*
+ * xasl_stream_get_privileges () - the privileges an XASL stream header says the statement was compiled with
+ *   xasl_stream(in): the XASL stream
+ *   privileges(out):
+ */
+void
+xasl_stream_get_privileges (char *xasl_stream, std::vector<XASL_PRIVILEGE> &privileges)
+{
+  char *ptr;
+  int n_oid_list, n_write_oid_list, n_read_oid_list, n_privileges, stmt_flags;
+
+  ptr = xasl_stream_unpack_class_oid_count (xasl_stream, n_oid_list);
+  ptr += n_oid_list * (OR_OID_SIZE + OR_INT_SIZE + OR_INT_SIZE);
+  ptr = or_unpack_int (ptr, &stmt_flags);
+  ptr = or_unpack_int (ptr, &n_write_oid_list);
+  ptr += n_write_oid_list * OR_OID_SIZE;
+  ptr = or_unpack_int (ptr, &n_read_oid_list);
+  ptr += n_read_oid_list * OR_OID_SIZE;
+
+  ptr = or_unpack_int (ptr, &n_privileges);
+  privileges.resize (n_privileges);
+  for (XASL_PRIVILEGE &privilege : privileges)
+    {
+      ptr = or_unpack_oid (ptr, &privilege.user);
+      ptr = or_unpack_oid (ptr, &privilege.object);
+      ptr = or_unpack_int (ptr, &privilege.kind);
+      ptr = or_unpack_int (ptr, &privilege.auth);
+    }
+}
+
+/*
  * xasl_stmt_info_get_packed_size () - the size xasl_stmt_info_pack () writes
  *   return: the size
  *   stmt_info(in): the statement information

@@ -349,6 +349,15 @@ oid_set_cached_class_oid (const int cache_id, const OID * oid)
 }
 
 /*
+ * oid_get_cached_class_oid () - get the OID of cached class
+ */
+const OID *
+oid_get_cached_class_oid (const int cache_id)
+{
+  return oid_Cache[cache_id].oid;
+}
+
+/*
  * oid_get_cached_class_name () - get the name of cached class
  *
  * return   :

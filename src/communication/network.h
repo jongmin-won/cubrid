@@ -343,7 +343,16 @@
   NET_SERVER_REQUEST_ITEM(NET_SERVER_INTERNAL_LOB_READ) \
   \
   /* the statistics of an index that DDL made - appended at the end so no existing request number moves */ \
-  NET_SERVER_REQUEST_ITEM(NET_SERVER_QST_UPDATE_NEW_INDEX_STATISTICS)
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_QST_UPDATE_NEW_INDEX_STATISTICS) \
+  \
+  /* the privileges of a statement that runs without a plan */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_QM_CHECK_PRIVILEGES) \
+  \
+  /* the privileges granted on an object */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_QM_GET_GRANTED_PRIVILEGES) \
+  \
+  /* the authorization epoch now */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_TM_GET_AUTH_EPOCH)
 
 enum net_server_request
 {

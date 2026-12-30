@@ -246,9 +246,14 @@ extern "C"
 
   extern void pt_prelock_cached_classes (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern PT_NODE *pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement);
+  extern DB_CLASS_MODIFICATION_STATUS pt_lock_classes (PT_NODE * statement, int num_classes, char **classes,
+						       const int *need_subclasses);
   extern bool pt_is_locked_class_name (const char *name);
   extern DB_CLASS_MODIFICATION_STATUS pt_has_modified_class (PARSER_CONTEXT * parser, PT_NODE * statement);
+  extern bool pt_has_decached_class (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern DB_CLASS_MODIFICATION_STATUS pt_has_modified_kept_class (PARSER_CONTEXT * parser, PT_NODE * statement);
+  extern DB_CLASS_MODIFICATION_STATUS pt_has_modified_synonym (PT_NODE * statement);
+  extern bool pt_has_undone_synonym (const PT_NODE * statement);
 
   extern PT_NODE *pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_OBJECT * class_op,
 					   const char *name1, const char *name2, char **new_trigger_stmt,
@@ -435,6 +440,7 @@ extern "C"
   extern void pt_void_internal_error (PARSER_CONTEXT * parser, const char *file, int line, const char *what);
 #endif
   extern DB_OBJECT *pt_check_user_owns_class (PARSER_CONTEXT * parser, PT_NODE * cls_ref);
+  extern int pt_check_ddl_privileges (PARSER_CONTEXT * parser, PT_NODE * node);
   extern PT_NODE *pt_domain_to_data_type (PARSER_CONTEXT * parser, DB_DOMAIN * domain);
   extern PT_NODE *pt_flat_spec_pre (PARSER_CONTEXT * parser, PT_NODE * p, void *scope, int *continue_walk);
   extern PT_NODE *pt_mark_location (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
@@ -736,6 +742,27 @@ extern "C"
 
   extern PT_NODE *pt_make_query_show_table (PARSER_CONTEXT * parser, bool is_full_syntax, int like_where_syntax,
 					    PT_NODE * like_or_where_expr);
+  extern bool pt_is_checked_by_client (const PT_NODE * node);
+  extern bool pt_is_compiled_for_other_user (const PT_NODE * statement);
+  extern PT_PRIVILEGE_LIST *pt_new_privilege_list (PARSER_CONTEXT * parser, bool is_collected);
+  extern PT_PRIVILEGE_LIST *pt_copy_privilege_list (PARSER_CONTEXT * parser, const PT_PRIVILEGE_LIST * list);
+  extern void pt_free_privilege_list (PARSER_CONTEXT * parser, PT_PRIVILEGE_LIST * list);
+  extern void pt_add_privilege (PARSER_CONTEXT * parser, PT_PRIVILEGE_LIST * list, DB_OBJECT * user,
+				PT_PRIVILEGE_KIND kind, DB_OBJECT * object, DB_AUTH auth);
+  extern void pt_add_privileges (PARSER_CONTEXT * parser, PT_PRIVILEGE_LIST * list, const PT_PRIVILEGE_LIST * from,
+				 DB_AUTH auth);
+  extern bool pt_is_collecting_privileges (const PARSER_CONTEXT * parser);
+  extern void pt_note_privilege (PARSER_CONTEXT * parser, PT_PRIVILEGE_KIND kind, DB_OBJECT * object, DB_AUTH auth);
+  extern PT_PRIVILEGE_LIST *pt_begin_plan_privileges (PARSER_CONTEXT * parser);
+  extern void pt_end_plan_privileges (PARSER_CONTEXT * parser, PT_PRIVILEGE_LIST * statement_privileges,
+				      struct xasl_node *xasl, bool is_run_once);
+  extern bool pt_is_action_checked (PARSER_CONTEXT * parser);
+  extern PT_NODE *pt_translate_query_to_evaluate (PARSER_CONTEXT * parser, PT_NODE * query);
+  extern void pt_note_synonym (PARSER_CONTEXT * parser, PT_PRIVILEGE_LIST * list, const char *name, DB_OBJECT * target);
+  extern bool pt_has_class_privilege (const PT_PRIVILEGE_LIST * list, DB_OBJECT * class_);
+  extern void pt_record_privilege_chn (PARSER_CONTEXT * parser, PT_NODE * statement);
+  struct xasl_privilege;
+  extern void pt_privilege_to_xasl (const PT_PRIVILEGE * privilege, struct xasl_privilege *line);
   extern PT_NODE *pt_make_query_showstmt (PARSER_CONTEXT * parser, unsigned int type, PT_NODE * args,
 					  int like_where_syntax, PT_NODE * where_cond);
   extern PT_NODE *pt_make_query_show_columns (PARSER_CONTEXT * parser, PT_NODE * original_cls_id, int like_where_syntax,

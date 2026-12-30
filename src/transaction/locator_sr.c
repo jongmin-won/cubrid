@@ -66,6 +66,7 @@
 #include "object_representation_sr.h"
 #include "query_executor.h"
 #include "query_manager.h"
+#include "privilege_sr.hpp"
 #include "query_reevaluation.hpp"
 #include "session.h"
 #if defined(ENABLE_SYSTEMTAP)
@@ -2871,6 +2872,13 @@ locator_fetch_object (THREAD_ENTRY * thread_p, OID * oid, int chn, LOCK lock,
       break;
 
     case LC_FETCH_CATALOG_VERSION:
+      if (lock == S_LOCK && class_oid != NULL && !OID_ISNULL (class_oid)
+	  && lock_object (thread_p, oid, class_oid, S_LOCK, LK_UNCOND_LOCK) != LK_GRANTED)
+	{
+	  /* the lock comes before the snapshot, which then sees what the holder waited for has committed */
+	  ASSERT_ERROR ();
+	  return ER_FAILED;
+	}
       mvcc_snapshot = logtb_get_catalog_read_snapshot (thread_p, &mvcc_snapshot_catalog, &catalog_read_holds_vacuum);
       assert (mvcc_snapshot != NULL);
       if (mvcc_snapshot == NULL)
@@ -8448,6 +8456,15 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 	    }
 	}
 
+      if (old_classname != NULL && !OID_IS_ROOTOID (oid))
+	{
+	  error_code = privilege_note_class_update (thread_p, oid, recdes);
+	  if (error_code != NO_ERROR)
+	    {
+	      goto error;
+	    }
+	}
+
       heap_create_update_context (&update_context, hfid, oid, class_oid, recdes, scan_cache,
 				  UPDATE_INPLACE_CURRENT_MVCCID);
       error_code = heap_update_logical (thread_p, &update_context);
@@ -8965,6 +8982,15 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 	  goto error;
 	}
       isold_object = update_context.is_logical_old;
+
+      if (oldrecdes != NULL && !no_data_new_address)
+	{
+	  error_code = privilege_note_update (thread_p, class_oid, oid, oldrecdes, recdes);
+	  if (error_code != NO_ERROR)
+	    {
+	      goto error;
+	    }
+	}
 
       /* AN INSTANCE: Update indices if any */
       if (has_index)
@@ -9486,6 +9512,8 @@ locator_delete_force_internal (THREAD_ENTRY * thread_p, HFID * hfid, OID * oid, 
        *
        * Note that we cannot have server deletes on classes.
        */
+      privilege_note_delete (thread_p, &class_oid);
+
       if (isold_object == true && has_index)
 	{
 #if defined (SERVER_MODE)
@@ -19026,7 +19054,8 @@ locator_decide_operation_type (LOCK lock_mode, LC_FETCH_VERSION_TYPE fetch_versi
     }
 
   if (lock_mode > NULL_LOCK && lock_mode <= S_LOCK
-      && (fetch_version_type == LC_FETCH_MVCC_VERSION || fetch_version_type == LC_FETCH_CURRENT_VERSION))
+      && (fetch_version_type == LC_FETCH_MVCC_VERSION || fetch_version_type == LC_FETCH_CURRENT_VERSION
+	  || fetch_version_type == LC_FETCH_CATALOG_VERSION))
     {
       /* In this situation, the operation type must be changed to S_SELECT.
        * The final lock mode will be decided when class type will be known */

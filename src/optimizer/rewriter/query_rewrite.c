@@ -25,6 +25,7 @@
 #include <assert.h>
 
 #include "query_rewrite.h"
+#include "authenticate.h"
 
 
 /*
@@ -750,5 +751,12 @@ qo_rewrite_queries_post (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int
 PT_NODE *
 mq_rewrite (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
-  return parser_walk_tree (parser, statement, qo_rewrite_queries, NULL, qo_rewrite_queries_post, NULL);
+  int save;
+
+  /* The views are expanded and the privileges are checked by now. The user of a view may have none on its tables. */
+  AU_SAVE_AND_DISABLE (save);
+  statement = parser_walk_tree (parser, statement, qo_rewrite_queries, NULL, qo_rewrite_queries_post, NULL);
+  AU_RESTORE (save);
+
+  return statement;
 }

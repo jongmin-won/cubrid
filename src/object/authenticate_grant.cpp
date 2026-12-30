@@ -41,6 +41,7 @@
 #include "msgcat_glossary.hpp"
 
 #include "jsp_cl.h"
+#include "locator_cl.h"
 
 #if defined(SA_MODE)
 #include "catalog_class.h"
@@ -1157,10 +1158,6 @@ au_add_privileges (DB_OBJECT_TYPE obj_type, MOP user, MOP obj_mop, MOP grantor, 
 static int
 check_grant_option (MOP classop, SM_CLASS *sm_class, DB_AUTH type)
 {
-  int error = NO_ERROR;
-  unsigned int *cache_bits;
-  unsigned int mask;
-
   /*
    * this potentially can be called during initialization when we don't
    * actually have any users yet.  If so, assume its ok
@@ -1170,39 +1167,7 @@ check_grant_option (MOP classop, SM_CLASS *sm_class, DB_AUTH type)
       return NO_ERROR;
     }
 
-  cache_bits = Au_cache.get_cache_bits (sm_class);
-  if (cache_bits == NULL)
-    {
-      return er_errid ();
-    }
-
-  if (*cache_bits == AU_CACHE_INVALID)
-    {
-      if (Au_cache.update (DB_OBJECT_CLASS, classop, sm_class))
-	{
-	  assert (er_errid () != NO_ERROR);
-	  return er_errid ();
-	}
-      cache_bits = Au_cache.get_cache_bits (sm_class);
-      if (cache_bits == NULL)
-	{
-	  assert (false);
-	  return er_errid ();
-	}
-    }
-
-  /* build the complete bit mask */
-  mask = type | (type << AU_GRANT_SHIFT);
-  if ((*cache_bits & mask) != mask)
-    {
-      error = appropriate_error (*cache_bits, mask);
-      if (error)
-	{
-	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, error, 0);
-	}
-    }
-
-  return error;
+  return Au_cache.check (DB_OBJECT_CLASS, classop, sm_class, type | (type << AU_GRANT_SHIFT));
 }
 
 /*
@@ -1767,49 +1732,6 @@ end:
 }
 
 /*
- * apply_grants -  Work function for au_compute_privilege.
- *   return: error code
- *   auth(in):  authorization object
- *   obj_type(in): object type of the grant
- *   class_mop(in): object being authorized; NULL for a system object
- *   bits(in):
- *
- * Note: Get the grant information for an authorization object and update
- *       the cache for any grants that apply to the class.
- */
-int
-apply_grants (MOP auth, DB_OBJECT_TYPE obj_type, MOP class_mop, unsigned int *bits)
-{
-  int error = NO_ERROR;
-  DB_SET *grants;
-  DB_VALUE grvalue;
-  int i, gsize;
-
-  error = get_grants (auth, &grants, 1);
-  if (error == NO_ERROR)
-    {
-      gsize = set_size (grants);
-      for (i = 0; i < gsize; i += GRANT_ENTRY_LENGTH)
-	{
-	  set_get_element (grants, GRANT_ENTRY_CLASS (i), &grvalue);
-	  if (db_get_object (&grvalue) == class_mop)
-	    {
-	      set_get_element (grants, GRANT_ENTRY_TYPE (i), &grvalue);
-	      if (db_get_int (&grvalue) == obj_type)
-		{
-		  set_get_element (grants, GRANT_ENTRY_CACHE (i), &grvalue);
-		  *bits |= db_get_int (&grvalue);
-		}
-	    }
-	}
-      set_free (grants);
-    }
-
-  return (error);
-}
-
-
-/*
  * collect_class_grants - Collects information about every grant of
  *                        a particular type made on a class.
  *   return: error code
@@ -2173,6 +2095,7 @@ au_compare_grantor_and_return (MOP *grantor, MOP obj_mop, DB_AUTH type, MOP logi
   DB_VALUE element;
   DB_SET *grants;
   int j, gsize;
+  LC_FETCH_VERSION_TYPE read_fetch_instance_version = TM_TRAN_READ_FETCH_VERSION ();
 
   assert ((grantor != NULL && obj_mop != NULL && login_user != NULL && class_owner != NULL) || drop_user != NULL);
 
@@ -2197,7 +2120,9 @@ au_compare_grantor_and_return (MOP *grantor, MOP obj_mop, DB_AUTH type, MOP logi
       /*
        * Check grantable user
        */
-      if (au_get_object (login_user, "authorization", &auth) != NO_ERROR)
+      db_set_read_fetch_instance_version (LC_FETCH_CATALOG_VERSION);
+      if (au_get_object (login_user, "authorization", &auth) != NO_ERROR
+	  || locator_fetch_instance (auth, DB_FETCH_QUERY_READ, LC_FETCH_CATALOG_VERSION) == NULL)
 	{
 	  error = ER_AU_ACCESS_ERROR;
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 2, AU_USER_CLASS_NAME, "authorization");
@@ -2253,6 +2178,7 @@ au_compare_grantor_and_return (MOP *grantor, MOP obj_mop, DB_AUTH type, MOP logi
 	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, error, 0);
 	    }
 	}
+      db_set_read_fetch_instance_version (read_fetch_instance_version);
     }
 
   return error;
@@ -2327,32 +2253,14 @@ au_check_execute_authorization (MOP obj_mop, DB_OBJECT_TYPE obj_type)
 
   if ((*bits & AU_EXECUTE) != AU_EXECUTE)
     {
-      if (*bits == AU_CACHE_INVALID)
+      error = db_get (obj_mop, CT_COMMON_ATTR_OWNER, &owner);
+      if (error != NO_ERROR)
 	{
-	  error = db_get (obj_mop, CT_COMMON_ATTR_OWNER, &owner);
-	  owner_mop = db_get_object (&owner);
+	  return error;
+	}
+      owner_mop = db_get_object (&owner);
 
-	  /* update the cache and try again */
-	  error = Au_cache.update (obj_type, obj_mop, owner_mop);
-	  if (error == NO_ERROR)
-	    {
-	      bits = Au_cache.get_proc_or_pkg_cache_bits (obj_mop);
-	      if (bits == NULL)
-		{
-		  return er_errid ();
-		}
-	      if ((*bits & AU_EXECUTE) != AU_EXECUTE)
-		{
-		  error = appropriate_error (*bits, AU_EXECUTE);
-		  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, error, 0);
-		}
-	    }
-	}
-      else
-	{
-	  error = appropriate_error (*bits, AU_EXECUTE);
-	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, error, 0);
-	}
+      error = Au_cache.check (obj_type, obj_mop, owner_mop, AU_EXECUTE);
     }
 
   return error;

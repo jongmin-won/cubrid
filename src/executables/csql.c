@@ -2446,7 +2446,6 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
 	    }
 	}
 
-      attr_spec = db_get_query_type_list (session, stmt_id);
       stmt_type = (CUBRID_STMT_TYPE) db_get_statement_type (session, stmt_id);
 
       if (db_set_statement_auto_commit (session, csql_is_auto_commit_requested (csql_arg)) != NO_ERROR)
@@ -2486,7 +2485,6 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
 		}
 	      csql_Num_failures += 1;
 
-	      free_attr_spec (&attr_spec);
 	      logddl_write_end ();
 	      continue;
 	    }
@@ -2507,6 +2505,12 @@ csql_execute_statements (const CSQL_ARGUMENT * csql_arg, int type, const void *s
 	  {
 	    const char *msg_p;
 
+	    /* an EXECUTE may have compiled the statement again, which changes its columns */
+	    if (result != NULL && db_get_query_result_format (result, &attr_spec) != NO_ERROR)
+	      {
+		csql_Error_code = CSQL_ERR_SQL_ERROR;
+		goto error;
+	      }
 	    csql_results (csql_arg, result, attr_spec, stmt_start_line_no, stmt_type);
 
 	    csql_Row_count = db_error;

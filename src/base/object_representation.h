@@ -858,6 +858,7 @@ enum
   ORC_CLASS_ATTR_COUNT_OFFSET = 60,
   ORC_CLASS_FLAGS = 64,
   ORC_CLASS_TYPE = 68,
+  ORC_CLASS_OWNER = 72,
   ORC_CLASS_TDE_ALGORITHM = 84
 };
 
@@ -1201,6 +1202,9 @@ extern int or_set_element_offset (char *setptr, int element);
 extern int or_get_bound_bit (char *bound_bits, int element);
 extern void or_put_bound_bit (char *bound_bits, int element, int bound);
 #endif
+
+/* the kind, the authorization and the object of the privilege an execution was refused for */
+#define OR_REFUSED_PRIVILEGE_SIZE (OR_INT_SIZE * 2 + OR_OID_SIZE)
 
 /* Data packing functions */
 extern char *or_pack_int (char *ptr, int number);

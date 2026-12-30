@@ -254,6 +254,26 @@ hm_srv_handle_unset_prepare_flag_all (void)
 }
 
 /*
+ * hm_srv_handle_compile_again_all () - have the next execution of every prepared handle compile its text. The results
+ *                                      that are open stay open.
+ *   return: void
+ */
+void
+hm_srv_handle_compile_again_all (void)
+{
+  for (int i = 0; i < max_handle_id; i++)
+    {
+      T_SRV_HANDLE *srv_handle = srv_handle_table[i];
+
+      if (srv_handle != NULL && srv_handle->is_prepared == TRUE)
+	{
+	  srv_handle->is_prepared = FALSE;
+	  srv_handle->replace_fallback = 1;
+	}
+    }
+}
+
+/*
  * hm_srv_handle_end_transaction_all () - mark every handle as no longer belonging to the running
  *                                        transaction.
  *

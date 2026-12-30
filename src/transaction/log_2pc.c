@@ -3149,6 +3149,7 @@ log_2pc_recovery (THREAD_ENTRY * thread_p)
 
       /* a recovered transaction does not tell which catalogs it changed, so its commit moves the authorization epoch */
       tdes->auth_modified = true;
+      tdes->privileges_reduced = true;
 
       switch (tdes->state)
 	{

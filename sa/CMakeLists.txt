@@ -485,6 +485,7 @@ set(TRANSACTION_SOURCES
   ${TRANSACTION_DIR}/log_recovery_redo.cpp
   ${TRANSACTION_DIR}/log_system_tran.cpp
   ${TRANSACTION_DIR}/log_tran_table.c
+  ${TRANSACTION_DIR}/privilege_sr.cpp
   ${WRITESET_DIR}/writeset.cpp
   ${WRITESET_DIR}/writeset_config.cpp
   ${WRITESET_DIR}/writeset_history.cpp

@@ -64,7 +64,10 @@
 #include "jsp_cl.h"
 #include "internal_lob_marker.h"
 #include "string_opfunc.h"
+#include "transaction_cl.h"
 #include "pl_signature.hpp"
+#include "xasl.h"
+#include "xasl_regu_alloc.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -1553,6 +1556,26 @@ pt_is_ddl_node_type (PT_NODE_TYPE node_type)
       return true;
     default:
       return false;
+    }
+}
+
+/*
+ * pt_is_checked_by_client () - whether the client checks the privileges of a statement by itself, when it compiles and
+ *				when it executes it, each time after query_refresh_privileges ()
+ */
+bool
+pt_is_checked_by_client (const PT_NODE * node)
+{
+  switch (node->node_type)
+    {
+    case PT_UPDATE_STATS:
+    case PT_GET_STATS:
+    case PT_SET_SYS_PARAMS:
+    case PT_EXECUTE_TRIGGER:
+    case PT_REMOVE_TRIGGER:
+      return true;
+    default:
+      return pt_is_ddl_node_type (node->node_type);
     }
 }
 
@@ -8469,6 +8492,7 @@ pt_make_query_showstmt (PARSER_CONTEXT * parser, unsigned int type, PT_NODE * ar
 
   /* get show column info */
   meta = showstmt_get_metadata ((SHOWSTMT_TYPE) type);
+  PT_PRIVILEGE_LIST *privileges = pt_new_privilege_list (parser, true);
 
   if (meta->only_for_dba)
     {
@@ -8477,6 +8501,10 @@ pt_make_query_showstmt (PARSER_CONTEXT * parser, unsigned int type, PT_NODE * ar
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, meta->alias_print);
 	  PT_ERRORc (parser, NULL, er_msg ());
 	  return NULL;
+	}
+      if (privileges != NULL)
+	{
+	  pt_add_privilege (parser, privileges, Au_user, PT_PRIVILEGE_DBA, NULL, DB_AUTH_NONE);
 	}
     }
 
@@ -8488,6 +8516,7 @@ pt_make_query_showstmt (PARSER_CONTEXT * parser, unsigned int type, PT_NODE * ar
     {
       return NULL;
     }
+  query->privileges = privileges;
 
   PT_SELECT_INFO_SET_FLAG (query, PT_SELECT_INFO_READ_ONLY);
 
@@ -8819,7 +8848,10 @@ pt_help_show_create_table (PARSER_CONTEXT * parser, PT_NODE * table_name, string
     }
 
   object_printer obj_print (strbuf);
-  obj_print.describe_class (class_op);
+  if (db_check_authorization (class_op, DB_AUTH_SELECT) == NO_ERROR)
+    {
+      obj_print.describe_class (class_op);
+    }
 
   if (strbuf.len () == 0)
     {
@@ -8836,6 +8868,10 @@ pt_help_show_create_table (PARSER_CONTEXT * parser, PT_NODE * table_name, string
 	{
 	  PT_ERRORc (parser, table_name, er_msg ());
 	}
+    }
+  else
+    {
+      pt_note_privilege (parser, PT_PRIVILEGE_OBJECT, class_op, DB_AUTH_SELECT);
     }
 }
 
@@ -8868,7 +8904,11 @@ pt_make_query_show_create_table (PARSER_CONTEXT * parser, PT_NODE * table_name)
       return NULL;
     }
 
+  /* this runs while the statement is parsed: its node takes the list */
+  PT_PRIVILEGE_LIST *privileges = parser->privileges = pt_new_privilege_list (parser, true);
+
   pt_help_show_create_table (parser, table_name, strbuf);
+  parser->privileges = NULL;
   if (strbuf.len () == 0)
     {
       return NULL;
@@ -8879,6 +8919,7 @@ pt_make_query_show_create_table (PARSER_CONTEXT * parser, PT_NODE * table_name)
     {
       return NULL;
     }
+  select->privileges = privileges;
 
   PT_SELECT_INFO_SET_FLAG (select, PT_SELECT_INFO_READ_ONLY);
 
@@ -18595,4 +18636,398 @@ pt_trigger_text_is_update_object (const char *text)
 
   return (pt_static_sql_next_token (&list, end, &start, &end) == PT_SS_TOKEN_IDENT
 	  && pt_static_sql_token_equals (text, start, end, "object"));
+}
+
+/*
+ * pt_new_privilege_list () - make an empty list of the privileges a statement is compiled with
+ *   return: the list, NULL with an error in the parser
+ *   parser(in):
+ *   is_collected(in): false if only the stored procedures and the DBLink servers are listed
+ */
+PT_PRIVILEGE_LIST *
+pt_new_privilege_list (PARSER_CONTEXT * parser, bool is_collected)
+{
+  PT_PRIVILEGE_LIST *list = parser->free_privilege_lists;
+
+  if (list != NULL)
+    {
+      parser->free_privilege_lists = list->next;
+    }
+  else
+    {
+      list = (PT_PRIVILEGE_LIST *) parser_alloc (parser, sizeof (PT_PRIVILEGE_LIST));
+    }
+  if (list == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "parser_alloc");
+      return NULL;
+    }
+  list->next = NULL;
+  list->first = NULL;
+  list->synonyms = NULL;
+  list->is_collected = is_collected;
+  list->compiled_by = Au_user;
+  list->passed_in = 0;
+  list->has_refused_value = false;
+
+  return list;
+}
+
+/*
+ * pt_copy_privilege_list () - copy a list. The one who copies gives the copy back with pt_free_privilege_list ()
+ *   return: the copy, NULL with an error in the parser
+ *   parser(in):
+ *   list(in): NULL for a statement whose privileges are not collected
+ */
+PT_PRIVILEGE_LIST *
+pt_copy_privilege_list (PARSER_CONTEXT * parser, const PT_PRIVILEGE_LIST * list)
+{
+  PT_PRIVILEGE_LIST *copy = pt_new_privilege_list (parser, list != NULL && list->is_collected);
+
+  if (copy != NULL && list != NULL)
+    {
+      for (const PT_PRIVILEGE * privilege = list->first; privilege != NULL; privilege = privilege->next)
+	{
+	  pt_add_privilege (parser, copy, privilege->user, privilege->kind, privilege->object, privilege->auth);
+	}
+      /* a synonym is only added before the others, so both lists can go on from the same ones */
+      copy->synonyms = list->synonyms;
+      copy->has_refused_value = list->has_refused_value;
+    }
+
+  return copy;
+}
+
+/*
+ * pt_free_privilege_list () - give a copy back to its parser for the next one
+ *   return: none
+ *   parser(in): the one it was copied with
+ *   list(in): nothing refers to it any more. NULL is allowed
+ */
+void
+pt_free_privilege_list (PARSER_CONTEXT * parser, PT_PRIVILEGE_LIST * list)
+{
+  PT_PRIVILEGE **link;
+
+  if (list == NULL)
+    {
+      return;
+    }
+  for (link = &list->first; *link != NULL; link = &(*link)->next)
+    {
+      ;
+    }
+  *link = parser->free_privileges;
+  parser->free_privileges = list->first;
+  list->first = NULL;
+
+  list->next = parser->free_privilege_lists;
+  parser->free_privilege_lists = list;
+}
+
+/*
+ * pt_compare_privilege () - the order of a list
+ *   return: negative, 0 or positive
+ */
+static int
+pt_compare_privilege (const PT_PRIVILEGE * privilege, DB_OBJECT * user, PT_PRIVILEGE_KIND kind, DB_OBJECT * object)
+{
+  int cmp = oid_compare (WS_OID (privilege->user), WS_OID (user));
+
+  if (cmp == 0)
+    {
+      cmp = (int) privilege->kind - (int) kind;
+    }
+  if (cmp == 0 && object != NULL)
+    {
+      cmp = oid_compare (WS_OID (privilege->object), WS_OID (object));
+    }
+
+  return cmp;
+}
+
+/*
+ * pt_add_privilege () - add a line to a list, or its authorization to the line of the same user and object
+ *   return: none
+ */
+void
+pt_add_privilege (PARSER_CONTEXT * parser, PT_PRIVILEGE_LIST * list, DB_OBJECT * user, PT_PRIVILEGE_KIND kind,
+		  DB_OBJECT * object, DB_AUTH auth)
+{
+  PT_PRIVILEGE **link;
+  PT_PRIVILEGE *privilege;
+  int cmp = -1;
+
+  if (list == NULL)
+    {
+      assert (pt_has_error (parser));
+      return;
+    }
+
+  for (link = &list->first; *link != NULL; link = &(*link)->next)
+    {
+      cmp = pt_compare_privilege (*link, user, kind, object);
+      if (cmp >= 0)
+	{
+	  break;
+	}
+    }
+
+  if (*link != NULL && cmp == 0)
+    {
+      if (((*link)->auth | auth) != (*link)->auth)
+	{
+	  (*link)->auth = (DB_AUTH) ((*link)->auth | auth);
+	  list->passed_in = 0;
+	}
+      return;
+    }
+
+  privilege = parser->free_privileges;
+  if (privilege != NULL)
+    {
+      parser->free_privileges = privilege->next;
+    }
+  else
+    {
+      privilege = (PT_PRIVILEGE *) parser_alloc (parser, sizeof (PT_PRIVILEGE));
+    }
+  if (privilege == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "parser_alloc");
+      return;
+    }
+  privilege->user = user;
+  privilege->kind = kind;
+  privilege->object = object;
+  privilege->auth = auth;
+  privilege->name = NULL;
+  privilege->chn = NULL_CHN;
+  privilege->schema_undo_epoch = 0;
+  privilege->next = *link;
+  *link = privilege;
+  list->passed_in = 0;
+}
+
+/*
+ * pt_add_privileges () - add every line of a list to another one
+ *   return: none
+ *   parser(in): the parser of list
+ *   list(in/out):
+ *   from(in):
+ *   auth(in): added to the authorization of each line
+ */
+void
+pt_add_privileges (PARSER_CONTEXT * parser, PT_PRIVILEGE_LIST * list, const PT_PRIVILEGE_LIST * from, DB_AUTH auth)
+{
+  const PT_PRIVILEGE *privilege;
+
+  if (list == NULL || from == NULL)
+    {
+      return;
+    }
+
+  for (privilege = from->first; privilege != NULL; privilege = privilege->next)
+    {
+      pt_add_privilege (parser, list, privilege->user, privilege->kind, privilege->object,
+			(DB_AUTH) (privilege->auth | auth));
+    }
+  for (const PT_USED_SYNONYM * synonym = from->synonyms; synonym != NULL; synonym = synonym->next)
+    {
+      pt_note_synonym (parser, list, synonym->name, synonym->target);
+    }
+  list->has_refused_value = list->has_refused_value || from->has_refused_value;
+}
+
+/*
+ * pt_note_synonym () - add a synonym the statement goes through, and the class it stands for, to a list
+ *   return: none
+ *   name(in): with its owner
+ */
+void
+pt_note_synonym (PARSER_CONTEXT * parser, PT_PRIVILEGE_LIST * list, const char *name, DB_OBJECT * target)
+{
+  PT_USED_SYNONYM *synonym;
+
+  for (synonym = list->synonyms; synonym != NULL; synonym = synonym->next)
+    {
+      if (synonym->target == target && strcmp (synonym->name, name) == 0)
+	{
+	  return;
+	}
+    }
+
+  synonym = (PT_USED_SYNONYM *) parser_alloc (parser, sizeof (PT_USED_SYNONYM));
+  if (synonym == NULL)
+    {
+      PT_INTERNAL_ERROR (parser, "parser_alloc");
+      return;
+    }
+  synonym->name = pt_append_string (parser, NULL, name);
+  synonym->target = target;
+  synonym->schema_undo_epoch = tran_get_schema_undo_epoch ();
+  synonym->next = list->synonyms;
+  list->synonyms = synonym;
+}
+
+/*
+ * pt_has_class_privilege () - whether a list names a class
+ */
+bool
+pt_has_class_privilege (const PT_PRIVILEGE_LIST * list, DB_OBJECT * class_)
+{
+  for (const PT_PRIVILEGE * privilege = list->first; privilege != NULL; privilege = privilege->next)
+    {
+      if (privilege->kind == PT_PRIVILEGE_OBJECT && ws_is_same_object (privilege->object, class_))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
+ * pt_is_collecting_privileges () - whether a check that passes now is one the statement or the view needs
+ *   return: true if it is
+ *   parser(in):
+ */
+bool
+pt_is_collecting_privileges (const PARSER_CONTEXT * parser)
+{
+  return (parser->privileges != NULL && parser->privileges->is_collected
+	  && (!Au_disable || parser->view_cache != NULL));
+}
+
+/*
+ * pt_note_privilege () - add a check that passed to the list of the current compilation
+ *   return: none
+ */
+void
+pt_note_privilege (PARSER_CONTEXT * parser, PT_PRIVILEGE_KIND kind, DB_OBJECT * object, DB_AUTH auth)
+{
+  /* stored procedures and servers are checked even when the authorization is off */
+  if (pt_is_collecting_privileges (parser)
+      || (parser->privileges != NULL && (kind == PT_PRIVILEGE_SERVER || auth == DB_AUTH_EXECUTE)))
+    {
+      pt_add_privilege (parser, parser->privileges, Au_user, kind, object, auth);
+    }
+}
+
+/*
+ * pt_privilege_to_xasl () - a line as the server reads it
+ *   return: none
+ */
+void
+pt_privilege_to_xasl (const PT_PRIVILEGE * privilege, XASL_PRIVILEGE * line)
+{
+  static_assert ((int) PT_PRIVILEGE_OBJECT == (int) XASL_PRIVILEGE_OBJECT
+		 && (int) PT_PRIVILEGE_SERVER == (int) XASL_PRIVILEGE_SERVER
+		 && (int) PT_PRIVILEGE_DBA == (int) XASL_PRIVILEGE_DBA
+		 && (int) PT_PRIVILEGE_PACKAGE == (int) XASL_PRIVILEGE_PACKAGE, "the privilege kinds differ");
+
+  line->user = *WS_OID (privilege->user);
+  line->kind = (int) privilege->kind;
+  line->auth = (int) privilege->auth;
+  if (privilege->object != NULL)
+    {
+      line->object = *WS_OID (privilege->object);
+    }
+  else
+    {
+      OID_SET_NULL (&line->object);
+    }
+}
+
+/*
+ * pt_begin_plan_privileges () - start the list of a plan with that of the statement. What the generation of the plan
+ *                               adds is the plan's only.
+ *   return: the list of the statement, to give to pt_end_plan_privileges ()
+ */
+PT_PRIVILEGE_LIST *
+pt_begin_plan_privileges (PARSER_CONTEXT * parser)
+{
+  PT_PRIVILEGE_LIST *statement_privileges = parser->privileges;
+
+  parser->privileges = pt_copy_privilege_list (parser, statement_privileges);
+
+  return statement_privileges;
+}
+
+/*
+ * pt_has_privileges () - whether a list holds every line of another one
+ *   return: true or false
+ *   list(in):
+ *   lines(in):
+ */
+static bool
+pt_has_privileges (const PT_PRIVILEGE_LIST * list, const PT_PRIVILEGE_LIST * lines)
+{
+  const PT_PRIVILEGE *held = list->first;
+
+  for (const PT_PRIVILEGE * line = lines->first; line != NULL; line = line->next)
+    {
+      while (held != NULL && pt_compare_privilege (held, line->user, line->kind, line->object) < 0)
+	{
+	  held = held->next;
+	}
+      if (held == NULL || pt_compare_privilege (held, line->user, line->kind, line->object) != 0
+	  || (held->auth | line->auth) != held->auth)
+	{
+	  return false;
+	}
+    }
+  return true;
+}
+
+/*
+ * pt_is_action_checked () - whether the running trigger action passed all of the current list when it started
+ *   return: true or false
+ */
+bool
+pt_is_action_checked (PARSER_CONTEXT * parser)
+{
+  return (parser->checked_privileges != NULL && parser->privileges != NULL
+	  && pt_has_privileges (parser->checked_privileges, parser->privileges));
+}
+
+/*
+ * pt_end_plan_privileges () - write the list of the plan to its header, and go back to that of the statement
+ *   return: none
+ *   xasl(in/out): NULL if the generation failed
+ *   is_run_once(in): the running execution sends the plan and no cache keeps it
+ *
+ * Note: a trigger action is decided once, when it starts (pt_exec_trigger_stmt ()).
+ */
+void
+pt_end_plan_privileges (PARSER_CONTEXT * parser, PT_PRIVILEGE_LIST * statement_privileges, XASL_NODE * xasl,
+			bool is_run_once)
+{
+  const bool is_sent = (xasl != NULL && parser->privileges != NULL && !(is_run_once && pt_is_action_checked (parser)));
+  const PT_PRIVILEGE *privilege;
+  int count = 0;
+
+  for (privilege = is_sent ? parser->privileges->first : NULL; privilege != NULL; privilege = privilege->next)
+    {
+      count++;
+    }
+  if (count > 0)
+    {
+      regu_array_alloc (&xasl->privileges, count);
+      if (xasl->privileges == NULL)
+	{
+	  PT_INTERNAL_ERROR (parser, "regu_array_alloc");
+	  count = 0;
+	}
+      xasl->n_privileges = count;
+      for (privilege = parser->privileges->first, count = 0; count < xasl->n_privileges; privilege = privilege->next)
+	{
+	  XASL_PRIVILEGE *line = &xasl->privileges[count++];
+
+	  pt_privilege_to_xasl (privilege, line);
+	  assert (!OID_ISTEMP (&line->user) && !OID_ISTEMP (&line->object));
+	}
+    }
+
+  pt_free_privilege_list (parser, parser->privileges);
+  parser->privileges = statement_privileges;
 }

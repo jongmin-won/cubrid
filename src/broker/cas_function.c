@@ -55,6 +55,7 @@
 #include "cas_execute.h"
 #include "cas_common_execute.h"
 #include "query_replace.h"
+#include "query_cl.h"
 #include "broker_filename.h"
 #include "dbtype.h"
 #include "db_session.h"
@@ -1003,6 +1004,13 @@ fn_prepare_and_execute (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_b
       goto prepare_and_execute_end;
     }
 
+  /* the driver does not prepare the statement of this request again */
+  srv_handle = hm_find_srv_handle (srv_h_id);
+  if (srv_handle != NULL)
+    {
+      srv_handle->is_pooled = FALSE;
+    }
+
   /* execute argv begins at prepare argv + 1 + prepare_argc_count */
   fn_execute_internal (sock_fd, 10, argv + 1 + prepare_argc_count, net_buf, req_info, &srv_h_id);
   if (IS_ERROR_INFO_SET ())
@@ -1407,6 +1415,7 @@ fn_schema_info (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_RE
 FN_RETURN
 fn_oid_get (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
+  query_statement_number statement (false);
   int pageid;
   short slotid, volid;
   int ret;
@@ -1429,6 +1438,7 @@ fn_oid_get (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_IN
 FN_RETURN
 fn_oid_put (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
+  query_statement_number statement (false);
   if (argc < 3 || argc % 3 != 1)
     {
       ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
@@ -1495,6 +1505,7 @@ fn_get_class_num_objs (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_bu
 FN_RETURN
 fn_oid (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
+  query_statement_number statement (false);
   DB_OBJECT *obj;
   char cmd;
   int err_code;
@@ -1524,7 +1535,11 @@ fn_oid (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO *
 	  ERROR_INFO_SET (CAS_ER_OBJECT, CAS_ERROR_INDICATOR);
 	  goto fn_oid_error;
 	}
-      err_code = db_drop (obj);
+      err_code = query_check_object_privileges (obj, DB_AUTH_DELETE, 0, NULL);
+      if (err_code == NO_ERROR)
+	{
+	  err_code = db_drop (obj);
+	}
     }
   else if (cmd == CCI_OID_IS_INSTANCE)
     {
@@ -1617,6 +1632,7 @@ fn_oid_error:
 FN_RETURN
 fn_collection (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
+  query_statement_number statement (false);
   char cmd;
   DB_OBJECT *obj;
   char *attr_name = (char *) "";
@@ -1706,6 +1722,15 @@ fn_collection (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ
   if (attr_name_size < 1)
     {
       ERROR_INFO_SET (CAS_ER_ARGS, CAS_ERROR_INDICATOR);
+      goto fn_col_finale;
+    }
+
+  err_code =
+    query_check_object_privileges (obj, (DB_AUTH) (cmd == CCI_COL_GET || cmd == CCI_COL_SIZE ? DB_AUTH_SELECT :
+						   DB_AUTH_SELECT | DB_AUTH_UPDATE), 1, &attr_name);
+  if (err_code < 0)
+    {
+      ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
       goto fn_col_finale;
     }
 
@@ -2097,6 +2122,7 @@ fn_cursor_close (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_R
 FN_RETURN
 fn_cursor_update (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
+  query_statement_number statement (false);
   int srv_h_id;
   int cursor_pos;
   T_SRV_HANDLE *srv_handle;

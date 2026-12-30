@@ -135,7 +135,7 @@ pt_query_to_set_table (PARSER_CONTEXT * parser, PT_NODE * node)
  *       The statement that fires a row trigger runs with the authorization check off, so the check is turned on for
  *       the owner of the trigger.
  */
-static PT_NODE *
+PT_NODE *
 pt_translate_query_to_evaluate (PARSER_CONTEXT * parser, PT_NODE * query)
 {
   int save;
@@ -178,15 +178,21 @@ pt_set_table_to_db (PARSER_CONTEXT * parser, PT_NODE * subquery_in, DB_VALUE * d
 
   subquery = parser_copy_tree (parser, subquery_in);
 
+  PT_PRIVILEGE_LIST *privileges = parser->privileges;
+  parser->privileges = pt_copy_privilege_list (parser, privileges);
   subquery = pt_translate_query_to_evaluate (parser, subquery);
   if (subquery == NULL)
     {
+      pt_free_privilege_list (parser, parser->privileges);
+      parser->privileges = privileges;
       return NULL;
     }
 
   query_id_self = parser->query_id;
   parser->query_id = NULL_QUERY_ID;
   error = do_select (parser, subquery, NULL);
+  pt_free_privilege_list (parser, parser->privileges);
+  parser->privileges = privileges;
   if (error == NO_ERROR)
     {
       list_id = (QFILE_LIST_ID *) subquery->etc;
@@ -1079,6 +1085,7 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
   int error = NO_ERROR;
   PT_NODE *arg1, *arg2, *arg3, *temp;
   PT_NODE *or_next;
+  PT_PRIVILEGE_LIST *privileges;
   DB_VALUE *val, opd1, opd2, opd3;
   PT_OP_TYPE op;
   PT_TYPE_ENUM type1 = PT_TYPE_NONE, type2 = PT_TYPE_NONE, type3 = PT_TYPE_NONE, common_type = PT_TYPE_NONE;
@@ -1444,10 +1451,14 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
       /* cannot directly evaluate tree, since this may modify it */
       temp = parser_copy_tree (parser, tree);
 
+      privileges = parser->privileges;
+      parser->privileges = pt_copy_privilege_list (parser, privileges);
       temp = pt_translate_query_to_evaluate (parser, temp);
 
       if (temp == NULL)
 	{
+	  pt_free_privilege_list (parser, parser->privileges);
+	  parser->privileges = privileges;
 	  if (!pt_has_error (parser))
 	    {
 	      PT_ERRORc (parser, tree, db_error_string (3));
@@ -1458,6 +1469,8 @@ pt_evaluate_tree_internal (PARSER_CONTEXT * parser, PT_NODE * tree, DB_VALUE * d
       query_id_self = parser->query_id;
       parser->query_id = NULL_QUERY_ID;
       error = do_select (parser, temp, NULL);
+      pt_free_privilege_list (parser, parser->privileges);
+      parser->privileges = privileges;
       if (error == NO_ERROR)
 	{
 	  /* If there isn't a value from the select, but the select succeeded, return a NULL instead of an error. It

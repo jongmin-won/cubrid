@@ -64,6 +64,8 @@ struct db_session
   void *stmt_cache_record;	/* malloc'd stmt_cache::privilege_record of a session the statement cache may keep */
   bool stmt_cache_taken;	/* handed out by the statement cache, not executed since (stmt_cache::store::take ()) */
   DB_COLUMN_CHECK column_check;	/* of this compilation, swapped with it (db_swap_compilation) */
+  bool execute_columns_changed;	/* the result columns of an EXECUTE may differ from what its PREPARE stored: each reply
+				 * tells them */
   unsigned int compile_env_version;	/* db_compile_environment_version () when this compilation was made */
   bool compiled_before_execution;	/* db_compile_before_execution () compiled the statement for this execution */
   DB_VALUE *text_values;	/* CBRD-27763: of a text of several statements, the values the driver bound

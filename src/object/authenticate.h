@@ -141,6 +141,7 @@ extern void au_ctx_destructor (void);
 #endif
 
 extern int au_login (const char *name, const char *password, bool ignore_dba_privilege);
+extern int au_get_user_change_count (void);
 extern int au_prove_password (const char *user_name, const char *des, const char *sha1, const char *sha2);
 
 /*
@@ -240,6 +241,8 @@ extern bool au_is_server_authorized_user (DB_VALUE * owner_val);
       Au_cache.reset_user_cache (); \
     } \
   while (0)
+
+extern void au_decache_users (void);
 //
 
 /*

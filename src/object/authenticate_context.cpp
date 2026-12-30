@@ -41,6 +41,8 @@
 
 bool use_console_password = false; // If true, allows password input from the console
 
+static CUB_THREAD_LOCAL int user_change_count = 0;
+
 /* DBA and PUBLIC must come first, in this order */
 const authenticate_context::system_user authenticate_context::system_users[] =
 {
@@ -565,12 +567,27 @@ authenticate_context::perform_login (const char *name, const char *password, boo
 		  if (is_user_changed)
 		    {
 		      tr_invalidate_user_cache ();
+		      db_prepared_tree_free_all ();
+		      user_change_count++;
 		    }
 		}
 	    }
 	}
     }
   return (error);
+}
+
+/*
+ * au_get_user_change_count () - number of times a login changed the user of this client
+ *   return: int
+ *
+ * Note: a statement keeps the privileges and the names of the user it was compiled for, so the ones compiled before the
+ *       count changed are to be compiled again. A user that is only switched to and back does not count.
+ */
+int
+au_get_user_change_count (void)
+{
+  return user_change_count;
 }
 
 int
@@ -613,7 +630,7 @@ authenticate_context::set_user (MOP newuser)
 	       * the current user authorization name.  In any case, this is
 	       * the place to set the current schema since the user just changed.
 	       */
-	      error = sc_set_current_schema (current_user);
+	      error = sc_set_current_schema (current_user, user_cache->name.c_str ());
 	    }
 	}
       else
@@ -696,6 +713,12 @@ bool
 authenticate_context::has_user_name (void)
 {
   return current_user != NULL || strlen (user_name) > 0;
+}
+
+MOP
+authenticate_context::get_session_user (void)
+{
+  return user_stack.empty () ? current_user : user_stack.front ();
 }
 
 /*
@@ -819,7 +842,7 @@ authenticate_context::push_user (MOP user)
   MOP save_user = Au_user;
   if (AU_SET_USER (user) == NO_ERROR)
     {
-      user_stack.push (save_user);
+      user_stack.push_back (save_user);
       return NO_ERROR;
     }
   else
@@ -831,14 +854,14 @@ authenticate_context::push_user (MOP user)
 int
 authenticate_context::pop_user (void)
 {
-  if (user_stack.size () == 0)
+  if (user_stack.empty ())
     {
       return ER_FAILED;
     }
 
-  if (AU_SET_USER (user_stack.top ()) == NO_ERROR)
+  if (AU_SET_USER (user_stack.back ()) == NO_ERROR)
     {
-      user_stack.pop ();
+      user_stack.pop_back ();
       return NO_ERROR;
     }
   else

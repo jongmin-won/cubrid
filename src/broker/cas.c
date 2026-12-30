@@ -54,6 +54,7 @@
 #include "perf_monitor.h"
 #include "cas_sql_log2.h"
 #include "error_manager.h"
+#include "authenticate.h"
 #include "transaction_cl.h"
 #include "work_space.h"
 #include "ddl_log.h"
@@ -1056,6 +1057,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
   FN_RETURN fn_ret = FN_KEEP_CONN;
   bool func_code_unknown;
   ER_STMT_FAIL_MARK stmt_fail_saved;
+  int user_change_count;
 
   error_info_clear ();
   init_msg_header (&client_msg_header);
@@ -1362,6 +1364,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
   er_stmt_fail_begin (&stmt_fail_saved);
   ws_free_deferred_objects ();
   ux_reset_executed ();
+  user_change_count = au_get_user_change_count ();
   fn_ret = (*server_fn) (sock_fd, argc, argv, net_buf, req_info);
   if (fn_ret == FN_KEEP_CONN)
     {
@@ -1374,6 +1377,10 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
     {
       /* a compilation went stale: the ones the statement cache keeps may have too */
       hm_stmt_cache_clear ();
+    }
+  if (au_get_user_change_count () != user_change_count)
+    {
+      hm_srv_handle_compile_again_all ();
     }
 
   if (cas_shard_flag == OFF && ux_is_database_connected ())

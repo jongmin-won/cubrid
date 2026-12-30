@@ -40,6 +40,7 @@
 #include "locator_cl.h"
 #include "transaction_cl.h"
 #include "execute_statement.h"
+#include "query_cl.h"
 #include "dbtype.h"
 #include "string_opfunc.h"
 #include "sp_context_rules.hpp"
@@ -212,7 +213,6 @@ static bool block_type_is_supported (DB_TYPE type);
 static void block_field_type (TP_DOMAIN * domain, const char *type_name, char *buf, int size);
 static int compile_trigger_activity (TR_TRIGGER * trigger, TR_ACTIVITY * activity, int with_evaluate, bool at_create);
 static int free_stale_statement (TR_ACTIVITY * activity);
-static bool is_merge_action (PT_NODE * statement);
 static int validate_trigger (TR_TRIGGER * trigger);
 static int reload_moved_block_trigger (TR_TRIGGER * trigger, bool * moved);
 static bool trigger_activity_in_use (TR_TRIGGER * trigger);
@@ -220,7 +220,7 @@ static bool block_call_has_arguments (TR_TRIGGER * trigger);
 static int follow_reloaded_block_trigger (TR_TRIGGER * trigger, TR_ACTIVITY ** act, bool * skip);
 
 static int get_user_trigger_objects (DB_TRIGGER_EVENT event, bool active_filter, DB_OBJLIST ** trigger_list);
-static int find_user_trigger_objects (DB_OBJLIST ** objects);
+static int find_user_trigger_objects (DB_OBJECT * user, DB_OBJLIST ** objects);
 
 static void reorder_schema_caches (TR_TRIGGER * trigger);
 static int find_trigger_by_name (const char *name, DB_OBJECT ** trigger_p);
@@ -1205,7 +1205,10 @@ trigger_to_object (TR_TRIGGER * trigger)
       /* get the object CHN so we know this template is still valid; get dirty version, as we need lock for triggers fetch */
       if (au_fetch_instance_force (object_p, &obj, AU_FETCH_READ, LC_FETCH_DIRTY_VERSION) == 0)
 	{
+	  /* a trigger without a class changes none */
+	  tran_set_schema_changed ();
 	  trigger->chn = WS_CHN (obj);
+	  trigger->schema_undo_epoch = tran_get_schema_undo_epoch ();
 	}
       else
 	{
@@ -1269,6 +1272,7 @@ object_to_trigger (DB_OBJECT * object, TR_TRIGGER * trigger)
     }
 
   trigger->chn = WS_CHN (obj);
+  trigger->schema_undo_epoch = tran_get_schema_undo_epoch ();
 
   /* OWNER */
   if (db_get (object, TR_ATT_OWNER, &value))
@@ -1866,10 +1870,14 @@ compile_trigger_activity (TR_TRIGGER * trigger, TR_ACTIVITY * activity, int with
   const char *msg;
   PT_NODE **node_ptr;
   int save;
+  TR_ACTIVITY old;
 
   if (activity != NULL && activity->type == TR_ACT_EXPRESSION && activity->source != NULL)
     {
-      free_compiled_statement (activity);
+      /* what was compiled before goes only when this succeeds */
+      old = *activity;
+      activity->parser = NULL;
+      activity->statement = NULL;
 
       /* build a string suitable for compilation */
       if (!with_evaluate)
@@ -1883,6 +1891,8 @@ compile_trigger_activity (TR_TRIGGER * trigger, TR_ACTIVITY * activity, int with
 	  if (text == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
+	      activity->parser = old.parser;
+	      activity->statement = old.statement;
 	      return er_errid ();
 	    }
 	  strcpy (text, EVAL_PREFIX);
@@ -1895,6 +1905,12 @@ compile_trigger_activity (TR_TRIGGER * trigger, TR_ACTIVITY * activity, int with
       if (activity->parser == NULL)
 	{
 	  assert (er_errid () != NO_ERROR);
+	  if (with_evaluate)
+	    {
+	      free_and_init (text);
+	    }
+	  activity->parser = old.parser;
+	  activity->statement = old.statement;
 	  return er_errid ();
 	}
 
@@ -1924,11 +1940,14 @@ compile_trigger_activity (TR_TRIGGER * trigger, TR_ACTIVITY * activity, int with
 	pt_compile_trigger_stmt ((PARSER_CONTEXT *) activity->parser, text, class_mop, curname, tempname,
 				 &activity->source, with_evaluate, at_create);
       AU_RESTORE (save);
-      if (activity->statement == NULL || pt_has_error ((PARSER_CONTEXT *) activity->parser))
+      if (activity->statement == NULL || pt_has_error ((PARSER_CONTEXT *) activity->parser)
+	  || er_stmt_fail_blocks_request ())
 	{
+	  /* report the error that failed the statement, not what came of it */
+	  (void) er_stmt_fail_raise ();
 	  error = er_errid ();
 	  /* Do not overwrite UNILATERALLY ABORTED error */
-	  if (!ER_IS_ABORTED_DUE_TO_DEADLOCK (error))
+	  if (!er_stmt_fail_blocks_request () && !ER_IS_ABORTED_DUE_TO_DEADLOCK (error))
 	    {
 	      err = pt_get_errors ((PARSER_CONTEXT *) activity->parser);
 	      if (err == NULL)
@@ -1990,6 +2009,16 @@ compile_trigger_activity (TR_TRIGGER * trigger, TR_ACTIVITY * activity, int with
 	{
 	  free_and_init (text);
 	}
+
+      if (activity->statement == NULL)
+	{
+	  activity->parser = old.parser;
+	  activity->statement = old.statement;
+	}
+      else
+	{
+	  free_compiled_statement (&old);
+	}
     }
 
   return error;
@@ -2010,7 +2039,28 @@ is_merge_action (PT_NODE * statement)
 }
 
 /*
- * free_stale_statement() - Free the compiled statement of an activity if a class it refers to has changed.
+ * keep_compiled_statement () - go on with the statement in use when it could not be compiled again
+ *   return: whether the statement was compiled before
+ *   activity(in):
+ *   error(in/out): of compile_trigger_activity ()
+ *
+ * Note: a REVOKE that commits while the outer statement runs fails the compilation. The server decides what the
+ *	 statement in use may do.
+ */
+static bool
+keep_compiled_statement (TR_ACTIVITY * activity, int *error)
+{
+  if (activity->parser == NULL || (*error != ER_TR_CONDITION_COMPILE && *error != ER_TR_ACTION_COMPILE))
+    {
+      return false;
+    }
+  er_clear ();
+  *error = NO_ERROR;
+  return true;
+}
+
+/*
+ * free_stale_statement() - Free the compiled statement of an activity if a class it refers to or the owner has changed.
  *    return: error code
  *    activity(in/out): activity
  *
@@ -2021,6 +2071,7 @@ static int
 free_stale_statement (TR_ACTIVITY * activity)
 {
   int error = NO_ERROR;
+  DB_CLASS_MODIFICATION_STATUS status;
 
   /* a nested firing may run inside the statement this would free */
   if (activity->parser == NULL || activity->in_use > 0)
@@ -2028,7 +2079,19 @@ free_stale_statement (TR_ACTIVITY * activity)
       return NO_ERROR;
     }
 
-  switch (pt_has_modified_class ((PARSER_CONTEXT *) activity->parser, (PT_NODE *) activity->statement))
+  status = pt_has_modified_class ((PARSER_CONTEXT *) activity->parser, (PT_NODE *) activity->statement);
+  if (status == DB_CLASS_NOT_MODIFIED && ((PT_NODE *) activity->statement)->privileges != NULL
+      && ((PT_NODE *) activity->statement)->privileges->has_refused_value)
+    {
+      /* a GRANT changes a constant of the statement */
+      status = DB_CLASS_MODIFIED;
+    }
+  if (status == DB_CLASS_NOT_MODIFIED && is_merge_action ((PT_NODE *) activity->statement))
+    {
+      status = pt_has_modified_synonym ((PT_NODE *) activity->statement);
+    }
+
+  switch (status)
     {
     case DB_CLASS_NOT_MODIFIED:
       break;
@@ -2080,9 +2143,10 @@ validate_trigger (TR_TRIGGER * trigger)
       return error;
     }
 
-  if (trigger->chn != WS_CHN (obj))
+  if (!trigger_activity_in_use (trigger)
+      && (trigger->chn != WS_CHN (obj) || trigger->schema_undo_epoch != tran_get_schema_undo_epoch ()))
     {
-      /* cache coherency numbers have changed, recache */
+      /* cache coherency numbers have changed, or a rollback may have restored one, recache */
 
       if (object_to_trigger (trigger->object, &new_trigger))
 	{
@@ -2409,7 +2473,7 @@ get_user_trigger_objects (DB_TRIGGER_EVENT event, bool active_filter, DB_OBJLIST
 
   AU_SAVE_AND_DISABLE (save);
 
-  error = find_user_trigger_objects (&objects);
+  error = find_user_trigger_objects (Au_user, &objects);
   for (o = objects; o != NULL && error == NO_ERROR; o = o->next)
     {
       error = tr_map_trigger_if_exists (o->op, &trigger);
@@ -2440,7 +2504,7 @@ get_user_trigger_objects (DB_TRIGGER_EVENT event, bool active_filter, DB_OBJLIST
  *    return: error
  *
  * Note:
- *    It goes through the trigger objects defined for the user, maps them to trigger objects and
+ *    It goes through the trigger objects defined for the user that logged in, maps them to trigger objects and
  *    stores them on specific lists for quick access.
  */
 int
@@ -2449,6 +2513,7 @@ tr_update_user_cache (void)
   int error = NO_ERROR;
   TR_TRIGGER *trigger;
   DB_OBJLIST *objects = NULL, *o;
+  DB_OBJECT *user = au_ctx ()->get_session_user ();
   int save;
 
   tr_User_triggers_valid = 0;
@@ -2458,7 +2523,7 @@ tr_update_user_cache (void)
       tr_User_triggers = NULL;
     }
 
-  if (Au_user == NULL)
+  if (user == NULL)
     {
       tr_User_triggers_valid = 1;
       return NO_ERROR;
@@ -2466,7 +2531,7 @@ tr_update_user_cache (void)
 
   AU_SAVE_AND_DISABLE (save);
 
-  error = find_user_trigger_objects (&objects);
+  error = find_user_trigger_objects (user, &objects);
   for (o = objects; o != NULL && error == NO_ERROR; o = o->next)
     {
       error = tr_map_trigger_if_exists (o->op, &trigger);
@@ -3367,18 +3432,19 @@ tr_find_trigger_objects (DB_OBJLIST ** objects)
 }
 
 /*
- * check_current_user_trigger() - Checks whether the object is a user trigger owned by the current user
+ * check_user_trigger() - Checks whether the object is a user trigger owned by a user
  *    return: error code
+ *    user(in):
  *    object(in): trigger object
- *    is_current_user_trigger(out): true if it is
+ *    is_user_trigger(out): true if it is
  */
 static int
-check_current_user_trigger (DB_OBJECT * object, bool * is_current_user_trigger)
+check_user_trigger (DB_OBJECT * user, DB_OBJECT * object, bool * is_user_trigger)
 {
   DB_VALUE value;
   int error;
 
-  *is_current_user_trigger = false;
+  *is_user_trigger = false;
 
   error = obj_get (object, TR_ATT_EVENT, &value);
   if (error != NO_ERROR)
@@ -3396,22 +3462,23 @@ check_current_user_trigger (DB_OBJECT * object, bool * is_current_user_trigger)
       return error;
     }
 
-  *is_current_user_trigger = ws_is_same_object (db_get_object (&value), Au_user);
+  *is_user_trigger = ws_is_same_object (db_get_object (&value), user);
   return NO_ERROR;
 }
 
 /*
- * find_user_trigger_objects() - Finds the user trigger objects owned by the current user
+ * find_user_trigger_objects() - Finds the user trigger objects owned by a user
  *    return: error code
+ *    user(in):
  *    objects(out): object list (returned), freed with ml_free
  */
 static int
-find_user_trigger_objects (DB_OBJLIST ** objects)
+find_user_trigger_objects (DB_OBJECT * user, DB_OBJLIST ** objects)
 {
   LIST_MOPS *lmops;
   int error;
   int i;
-  bool is_current_user_trigger;
+  bool is_user_trigger;
 
   *objects = NULL;
 
@@ -3423,8 +3490,8 @@ find_user_trigger_objects (DB_OBJLIST ** objects)
 
   for (i = 0; i < lmops->num && error == NO_ERROR; i++)
     {
-      error = check_current_user_trigger (lmops->mops[i], &is_current_user_trigger);
-      if (error == NO_ERROR && is_current_user_trigger)
+      error = check_user_trigger (user, lmops->mops[i], &is_user_trigger);
+      if (error == NO_ERROR && is_user_trigger)
 	{
 	  error = ml_append (objects, lmops->mops[i], NULL);
 	}
@@ -3478,6 +3545,7 @@ tr_map_trigger_if_exists (DB_OBJECT * object, TR_TRIGGER ** trigger)
  *    If the trigger is associated with a user, the current user must be the owner of the trigger or a member
  *    of the DBA group.
  *    If the alter flag is set, it means that the trigger is about to be modified in some way.
+ *    A rollback of the modification has the trigger read again, as one of a class does (tran_get_schema_undo_epoch).
  */
 static bool
 check_authorization (TR_TRIGGER * trigger, bool alter_flag)
@@ -3528,6 +3596,11 @@ check_authorization (TR_TRIGGER * trigger, bool alter_flag)
 	{
 	  status = true;
 	}
+    }
+
+  if (status && alter_flag)
+    {
+      tran_set_schema_changed ();
     }
 
   return status;
@@ -4127,6 +4200,16 @@ tr_create_trigger (const char *name, DB_TRIGGER_STATUS status, double priority, 
   if (trigger->action != NULL && compile_trigger_activity (trigger, trigger->action, 0, true))
     {
       goto error;
+    }
+
+  /* they were compiled with the privileges of the user that creates the trigger */
+  if (trigger->condition != NULL)
+    {
+      free_compiled_statement (trigger->condition);
+    }
+  if (trigger->action != NULL)
+    {
+      free_compiled_statement (trigger->action);
     }
 
   if (tran_system_savepoint (UNIQUE_SAVEPOINT_CREATE_TRIGGER) != NO_ERROR)
@@ -4777,6 +4860,8 @@ eval_condition (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, boo
   TR_ACTIVITY *act;
   DB_VALUE value;
   int pt_status;
+  bool used_cached_statement = true;
+  bool is_renewal;
 
   act = trigger->condition;
   if (act == NULL)
@@ -4797,17 +4882,20 @@ eval_condition (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, boo
     }
   else
     {
-      if (tr_Current_depth <= 1 && ++act->exec_cnt > prm_get_integer_value (PRM_ID_RESET_TR_PARSER)
-	  && prm_get_integer_value (PRM_ID_RESET_TR_PARSER) > 0)
+    compile_stmt_again:
+      /* the statement in use keeps the memory of its executions, so it is compiled again at intervals */
+      is_renewal = (act->in_use == 0 && ++act->exec_cnt > prm_get_integer_value (PRM_ID_RESET_TR_PARSER)
+		    && prm_get_integer_value (PRM_ID_RESET_TR_PARSER) > 0);
+      if (is_renewal)
 	{
-	  free_compiled_statement (act);
 	  act->exec_cnt = 0;
 	}
 
       error = free_stale_statement (act);
-      if (error == NO_ERROR && act->parser == NULL)
+      if (error == NO_ERROR && (act->parser == NULL || is_renewal))
 	{
 	  error = compile_trigger_activity (trigger, act, 1, false);
+	  used_cached_statement = keep_compiled_statement (act, &error);
 	}
 
       if (error == NO_ERROR)
@@ -4848,8 +4936,19 @@ eval_condition (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, boo
 	       * recall that pt_exec_trigger_stmt can return a positive
 	       * value for success, errors must be checked against negative
 	       */
+	      if (query_is_refused (pt_status))
+		{
+		  query_discard_privileges ();
+		}
+	      if (pt_status == ER_QPROC_INVALID_XASLNODE && used_cached_statement && act->in_use == 0)
+		{
+		  free_compiled_statement (act);
+		  er_clear ();
+		  goto compile_stmt_again;
+		}
 	      if (pt_status < 0)
 		{
+		  (void) query_set_refused_error (pt_status);
 		  error = signal_evaluation_error (trigger, ER_TR_CONDITION_EVAL);
 		  /* The next firing reuses the parser and must not see this error. An outer firing that evaluates the same
 		   * condition still reports it. */
@@ -4940,10 +5039,9 @@ eval_action (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, bool *
   TR_RECURSION_DECISION dec;
   bool is_statement = false;
   bool used_cached_statement = true;
+  bool is_renewal;
   bool reloaded = false;
   bool skip_reloaded = false;
-  void *outer_parser = NULL;
-  void *outer_statement = NULL;
 
   if (trigger->object)
     {
@@ -5020,29 +5118,21 @@ eval_action (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, bool *
 	  break;
 
 	case TR_ACT_EXPRESSION:
-	  if (act->parser != NULL && is_merge_action ((PT_NODE *) act->statement))
-	    {
-	      /* A MERGE is compiled at each firing. Set aside the one of an outer firing, which still runs, or the one
-	       * that CREATE TRIGGER compiled. */
-	      outer_parser = act->parser;
-	      outer_statement = act->statement;
-	      act->parser = NULL;
-	      act->statement = NULL;
-	    }
 	  error = do_flush_before_trigger ();
 	  if (error != NO_ERROR)
 	    {
 	      break;
 	    }
 	compile_stmt_again:
-	  if (tr_Current_depth <= 1 && ++act->exec_cnt > prm_get_integer_value (PRM_ID_RESET_TR_PARSER)
-	      && prm_get_integer_value (PRM_ID_RESET_TR_PARSER) > 0)
+	  /* the statement in use keeps the memory of its executions, so it is compiled again at intervals */
+	  is_renewal = (act->in_use == 0 && ++act->exec_cnt > prm_get_integer_value (PRM_ID_RESET_TR_PARSER)
+			&& prm_get_integer_value (PRM_ID_RESET_TR_PARSER) > 0);
+	  if (is_renewal)
 	    {
-	      free_compiled_statement (act);
 	      act->exec_cnt = 0;
 	    }
 	  error = free_stale_statement (act);
-	  if (error == NO_ERROR && act->parser == NULL)
+	  if (error == NO_ERROR && (act->parser == NULL || is_renewal))
 	    {
 	      /*
 	       * A call with arguments to a procedure that has moved does not fail.
@@ -5071,7 +5161,6 @@ eval_action (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, bool *
 		}
 
 	      error = compile_trigger_activity (trigger, act, 0, false);
-	      used_cached_statement = false;
 
 	      /*
 	       * A call without arguments to a procedure that has moved compiles.
@@ -5102,6 +5191,7 @@ eval_action (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, bool *
 		      error = compile_trigger_activity (trigger, act, 0, false);
 		    }
 		}
+	      used_cached_statement = keep_compiled_statement (act, &error);
 	    }
 
 	  if (error != NO_ERROR)
@@ -5129,10 +5219,15 @@ eval_action (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, bool *
 				      &value);
 	      act->in_use--;
 
+	      if (query_is_refused (pt_status))
+		{
+		  query_discard_privileges ();
+		}
+
 	      /* If using the cached statement and ER_QPROC_INVALID_XASLNODE error returned, It means that the
 	       * act->statement is old or invalid. It should be re-compiled again.
 	       */
-	      if (pt_status == ER_QPROC_INVALID_XASLNODE && used_cached_statement)
+	      if (pt_status == ER_QPROC_INVALID_XASLNODE && used_cached_statement && act->in_use == 0)
 		{
 		  free_compiled_statement (act);
 
@@ -5173,6 +5268,7 @@ eval_action (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, bool *
 
 	      if (pt_status < 0)
 		{
+		  (void) query_set_refused_error (pt_status);
 		  error = signal_evaluation_error (trigger, ER_TR_ACTION_EVAL);
 		  /*
 		   * Reset the error stuff so that we'll try things
@@ -5197,20 +5293,6 @@ eval_action (TR_TRIGGER * trigger, DB_OBJECT * current, DB_OBJECT * temp, bool *
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, trigger->name);
 	  break;
 	}
-    }
-
-  /* the trigger may have been read again, which frees the action it had */
-  act = trigger->action;
-  if (act != NULL && act->parser != NULL && is_merge_action ((PT_NODE *) act->statement))
-    {
-      /* A MERGE is checked for authorization when it is compiled. It is compiled at each firing, so that a privilege
-       * revoked since is noticed. */
-      free_compiled_statement (act);
-    }
-  if (outer_parser != NULL)
-    {
-      act->parser = outer_parser;
-      act->statement = outer_statement;
     }
 
   return error;
@@ -7286,6 +7368,29 @@ tr_reset_renamed_trigger_cache (DB_OBJECT * trigger_object, const char *name)
 }
 
 /*
+ * tr_change_cached_owner() - Has the cache of a trigger run it as its new owner.
+ *    return: none
+ *    trigger_object(in): trigger object whose owner has changed
+ *    owner(in): new owner
+ *
+ * Note:
+ *    The activities are compiled again, as the new owner, when they are used next (free_stale_statement).
+ *    The transaction may still roll back the change,
+ *    so the cache coherency number is reset to have the trigger read again when it is validated next.
+ */
+void
+tr_change_cached_owner (DB_OBJECT * trigger_object, DB_OBJECT * owner)
+{
+  TR_TRIGGER *trigger = (TR_TRIGGER *) mht_get (tr_object_map, (void *) trigger_object);
+
+  if (trigger != NULL)
+    {
+      trigger->owner = owner;
+      trigger->chn = NULL_CHN;
+    }
+}
+
+/*
  * tr_change_block_procedure_owner() - Moves the internal procedure of a PL/CSQL block action to a new owner.
  *    return: error code
  *    trigger_object(in): trigger object whose owner is changing
@@ -7617,8 +7722,8 @@ tr_set_priority (DB_OBJECT * trigger_object, double priority, bool call_from_api
 	    }
 	  else
 	    {
-	      /* this was a user trigger, rebuild the cache */
-	      tr_update_user_cache ();
+	      /* this was a user trigger */
+	      tr_invalidate_user_cache ();
 	    }
 	}
     }

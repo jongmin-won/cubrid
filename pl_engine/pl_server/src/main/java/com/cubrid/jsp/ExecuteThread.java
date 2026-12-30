@@ -122,6 +122,13 @@ public class ExecuteThread extends Thread {
     private boolean exchangePending = false;
 
     /*
+     * The number the last message of the server carried. A privilege the server let pass may be
+     * kept while the number stays the one of that answer, and not at all if it is 0: a commit, a
+     * rollback, or a change of privileges by the transaction itself moves it.
+     */
+    private long passedNumber = 0;
+
+    /*
      * Query handlers of the statements closed since the last prepare of this thread. The next
      * prepare carries them, so that releasing them takes no round trip of its own. Keep them per
      * thread: a nested call through the server has another thread and another handler list in
@@ -336,6 +343,7 @@ public class ExecuteThread extends Thread {
 
         /* read header */
         Header header = new Header(unpacker);
+        passedNumber = header.passedNumber;
         ctx = ContextManager.getContext(header.sessionId);
 
         int startOffset = unpacker.getCurrentPosition();
@@ -383,7 +391,12 @@ public class ExecuteThread extends Thread {
         writeBuffer(packCommand(code, buffer));
         ByteBuffer response = receiveBuffer();
         exchangePending = false;
+        passedNumber = new Header(new CUBRIDUnpacker(response.duplicate())).passedNumber;
         return response;
+    }
+
+    public long getPassedNumber() {
+        return passedNumber;
     }
 
     // a request to the server whose request code is in the payload

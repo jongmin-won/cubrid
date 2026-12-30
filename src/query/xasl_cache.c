@@ -32,6 +32,7 @@
 #include "system_parameter.h"
 #include "list_file.h"
 #include "perf_monitor.h"
+#include "privilege_sr.hpp"
 #include "query_executor.h"
 #include "runtime_memory.h"
 #include "query_manager.h"
@@ -379,6 +380,7 @@ static void xcache_stats_slots_free (void);
 STATIC_INLINE XCACHE_STATS *xcache_own_stats (THREAD_ENTRY * thread_p) __attribute__ ((ALWAYS_INLINE));
 static INT64 xcache_stat_get (size_t offset);
 static bool xcache_entry_is_related_to_oid (XASL_CACHE_ENTRY * xcache_entry, const void *arg);
+static bool xcache_entry_reads_oid (XASL_CACHE_ENTRY * xcache_entry, const OID * oid);
 static bool xcache_entry_is_related_to_sha1 (XASL_CACHE_ENTRY * xcache_entry, const void *arg);
 static XCACHE_CLEANUP_REASON xcache_need_cleanup (void);
 
@@ -733,6 +735,9 @@ xcache_entry_init (void *entry)
   XASL_CACHE_ENTRY *xcache_entry = XCACHE_PTR_TO_ENTRY (entry);
   /* Add here if anything should be initialized. */
   xcache_entry->related_objects = NULL;
+  xcache_entry->n_privileges = 0;
+  xcache_entry->privileges = NULL;
+  xcache_entry->privilege_number = 0;
   xcache_entry->ref_count = 0;
   xcache_entry->clr_count = 0;
 
@@ -940,10 +945,11 @@ xcache_entry_uninit (void *entry)
 		  XCACHE_LOG_ENTRY_TEXT ("xasl cache entry") XCACHE_LOG_TRAN_TEXT,
 		  XCACHE_LOG_ENTRY_ARGS (xcache_entry), XCACHE_LOG_TRAN_ARGS (thread_p));
 
-      /* the texts and the related objects are one block */
+      /* the texts, the related objects and the privileges are one block */
       xcache_free_block (xcache_entry->sql_info.sql_hash_text);
       xcache_entry->sql_info.sql_hash_text = NULL;
       xcache_entry->related_objects = NULL;
+      xcache_entry->privileges = NULL;
 
       XASL_ID_SET_NULL (&xcache_entry->xasl_id);
 
@@ -977,6 +983,7 @@ xcache_entry_uninit (void *entry)
 		  XCACHE_LOG_ENTRY_TEXT ("xasl cache entry") XCACHE_LOG_TRAN_TEXT,
 		  XCACHE_LOG_ENTRY_ARGS (xcache_entry), XCACHE_LOG_TRAN_ARGS (thread_p));
       xcache_entry->related_objects = NULL;
+      xcache_entry->privileges = NULL;
       xcache_entry->sql_info.sql_hash_text = NULL;
       xcache_entry->sql_info.sql_plan_text = NULL;
       xcache_entry->sql_info.sql_user_text = NULL;
@@ -1329,6 +1336,63 @@ xcache_find_sha1 (THREAD_ENTRY * thread_p, const SHA1Hash * sha1, const XASL_CAC
   return NO_ERROR;
 }
 
+#if defined (SERVER_MODE)
+/*
+ * xcache_check_privileges () - Check that the users still have the privileges a plan was compiled with.
+ *
+ * return		 : Error code, the entry is unfixed then.
+ * thread_p (in)	 : Thread entry.
+ * xcache_entry (in/out) : Fixed entry whose classes are locked. Unfixed and set to NULL if the plan cannot run: a
+ *			   privilege is gone, or a DDL deleted the entry. The entry a privilege is missing for stays
+ *			   in the cache, and every execution checks it again until the privilege is back.
+ */
+static int
+xcache_check_privileges (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY ** xcache_entry)
+{
+  XASL_CACHE_ENTRY *entry = *xcache_entry;
+  bool has_privileges = false, is_deleted = false;
+  INT64 number, passed_number;
+  int error_code;
+
+  if (entry->n_privileges == 0)
+    {
+      return NO_ERROR;
+    }
+
+  number = privilege_get_reduction_number ();
+  if (ATOMIC_LOAD_64_ACQUIRE (&entry->privilege_number) == number
+      && privilege_note_passed (thread_p, entry->n_privileges, entry->privileges, number))
+    {
+      return NO_ERROR;
+    }
+  if (!privilege_is_passed (thread_p, entry->n_privileges, entry->privileges, &passed_number))
+    {
+      error_code = privilege_lock_classes (thread_p, entry->n_privileges, entry->privileges);
+      if (error_code == NO_ERROR)
+	{
+	  is_deleted = (ATOMIC_INC_32 (&entry->xasl_id.cache_flag, 0) & XCACHE_ENTRY_MARK_DELETED) != 0;
+	  if (!is_deleted)
+	    {
+	      error_code = privilege_check (thread_p, entry->n_privileges, entry->privileges, &has_privileges);
+	    }
+	}
+      if (error_code != NO_ERROR || is_deleted || !has_privileges)
+	{
+	  xcache_unfix (thread_p, entry);
+	  *xcache_entry = NULL;
+	  return error_code;
+	}
+    }
+
+  /* neither what the statement keeps from before a reduction nor what the transaction changed holds for the others */
+  if (passed_number == number && !privilege_is_changed_by_me (thread_p, entry->n_privileges, entry->privileges))
+    {
+      ATOMIC_STORE_64_RELEASE (&entry->privilege_number, number);
+    }
+  return NO_ERROR;
+}
+#endif /* SERVER_MODE */
+
 /*
  * xcache_find_xasl_id_for_execute () - Find XASL cache entry by XASL_ID. Besides matching SHA-1, we have to match
  *                                      time_stored.
@@ -1462,6 +1526,18 @@ xcache_find_xasl_id_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xid, X
     }
 
   assert ((*xcache_entry) != NULL);
+
+#if defined (SERVER_MODE)
+  error_code = xcache_check_privileges (thread_p, xcache_entry);
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
+  if (*xcache_entry == NULL)
+    {
+      return NO_ERROR;
+    }
+#endif /* SERVER_MODE */
 
   error_code = xcache_get_clone (thread_p, *xcache_entry, xclone);
   if (error_code != NO_ERROR)
@@ -2048,12 +2124,14 @@ xcache_need_cleanup (void)
  * class_oids (in)    : Related objects OID's.
  * class_locks (in)   : Related objects locks.
  * tcards (in)	      : Related objects cardinality.
+ * n_privileges (in)  : Count of privileges.
+ * privileges (in)    : Privileges the plan was compiled with.
  * xcache_entry (out) : XASL cache entry.
  */
 int
 xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_STREAM * stream,
-	       int n_oid, const OID * class_oids, const int *class_locks, const int *tcards,
-	       XASL_CACHE_ENTRY ** xcache_entry)
+	       int n_oid, const OID * class_oids, const int *class_locks, const int *tcards, int n_privileges,
+	       const XASL_PRIVILEGE * privileges, XASL_CACHE_ENTRY ** xcache_entry)
 {
   int error_code = NO_ERROR;
   bool inserted = false;
@@ -2062,6 +2140,7 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
   INT32 new_cache_flag;
   XASL_CACHE_ENTRY *to_be_recompiled = NULL;
   XCACHE_RELATED_OBJECT *related_objects = NULL;
+  XASL_PRIVILEGE *entry_privileges = NULL;
   char *sql_hash_text = NULL;
   char *sql_user_text = NULL;
   char *sql_plan_text = NULL;
@@ -2084,7 +2163,7 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 
   XCACHE_STAT_INC (thread_p, inserts);
 
-  /* Allocate XASL cache entry data: the texts, then the related objects. */
+  /* Allocate XASL cache entry data: the texts, the related objects, then the privileges. */
   sql_hash_text_len = strlen (context->sql_hash_text) + 1;
   if (context->sql_user_text != NULL)
     {
@@ -2095,7 +2174,8 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
       sql_plan_text_len = strlen (context->sql_plan_text) + 1;
     }
   texts_len = DB_ALIGN (sql_hash_text_len + sql_user_text_len + sql_plan_text_len, MAX_ALIGNMENT);
-  strbuf = xcache_alloc_block (texts_len + n_oid * sizeof (XCACHE_RELATED_OBJECT));
+  strbuf = xcache_alloc_block (texts_len + n_oid * sizeof (XCACHE_RELATED_OBJECT)
+			       + n_privileges * sizeof (XASL_PRIVILEGE));
   if (strbuf == NULL)
     {
       ASSERT_ERROR_AND_SET (error_code);
@@ -2144,6 +2224,12 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 	}
     }
 
+  if (n_privileges > 0)
+    {
+      entry_privileges = (XASL_PRIVILEGE *) (sql_hash_text + texts_len + n_oid * sizeof (XCACHE_RELATED_OBJECT));
+      memcpy (entry_privileges, privileges, n_privileges * sizeof (XASL_PRIVILEGE));
+    }
+
   /* save stored time */
   (void) gettimeofday (&time_stored, NULL);
   CACHE_TIME_MAKE (&stream->xasl_id->time_stored, &time_stored);
@@ -2178,6 +2264,9 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
       (*xcache_entry)->xasl_id.cache_flag = 1;	/* Start with fix count = 1. */
       (*xcache_entry)->n_related_objects = n_oid;
       (*xcache_entry)->related_objects = related_objects;
+      (*xcache_entry)->n_privileges = n_privileges;
+      (*xcache_entry)->privileges = entry_privileges;
+      (*xcache_entry)->privilege_number = 0;
       (*xcache_entry)->sql_info.sql_hash_text = sql_hash_text;
       (*xcache_entry)->sql_info.sql_user_text = sql_user_text;
       (*xcache_entry)->sql_info.sql_plan_text = sql_plan_text;
@@ -2452,7 +2541,7 @@ xcache_invalidate_qcaches (THREAD_ENTRY * thread_p, const OID * oid)
 	      continue;
 	    }
 
-	  if (xcache_entry_is_related_to_oid (xcache_entry, oid))
+	  if (xcache_entry_reads_oid (xcache_entry, oid))
 	    {
 	      (void) qfile_clear_list_cache (thread_p, xcache_entry, false);
 	    }
@@ -2569,7 +2658,8 @@ xcache_entry_get_entrysize (XASL_CACHE_ENTRY * xcache_entry)
     + xcache_get_block_memory (xcache_entry->stream.buffer, xcache_entry->stream.buffer_size)
     + xcache_get_block_memory (info->sql_hash_text,
 			       xcache_entry->sql_text_size
-			       + sizeof (XCACHE_RELATED_OBJECT) * xcache_entry->n_related_objects);
+			       + sizeof (XCACHE_RELATED_OBJECT) * xcache_entry->n_related_objects
+			       + sizeof (XASL_PRIVILEGE) * xcache_entry->n_privileges);
 }
 
 /*
@@ -2589,6 +2679,23 @@ xcache_entry_get_clonesize (XASL_CACHE_ENTRY * xcache_entry)
     }
   clone_size *= xcache_entry->n_cache_clones;
   return clone_size;
+}
+
+/*
+ * xcache_entry_reads_oid () - Is OID a related object other than a class only the privileges name.
+ */
+static bool
+xcache_entry_reads_oid (XASL_CACHE_ENTRY * xcache_entry, const OID * oid)
+{
+  for (int i = 0; i < xcache_entry->n_related_objects; i++)
+    {
+      if (xcache_entry->related_objects[i].tcard != XASL_PRIVILEGE_OID_TCARD
+	  && OID_EQ (&xcache_entry->related_objects[i].oid, oid))
+	{
+	  return true;
+	}
+    }
+  return false;
 }
 
 /*
@@ -3586,7 +3693,8 @@ xcache_check_recompilation_threshold (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY 
 
       if (object->tcard < 0)
 	{
-	  assert (object->tcard == XASL_CLASS_NO_TCARD || object->tcard == XASL_SERIAL_OID_TCARD);
+	  assert (object->tcard == XASL_CLASS_NO_TCARD || object->tcard == XASL_SERIAL_OID_TCARD
+		  || object->tcard == XASL_PRIVILEGE_OID_TCARD);
 	  continue;
 	}
 

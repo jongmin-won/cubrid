@@ -7791,6 +7791,11 @@ qfile_is_list_cache_older_than_change (THREAD_ENTRY * thread_p, const XASL_CACHE
 
   for (i = 0; i < xasl->n_related_objects; i++)
     {
+      if (xasl->related_objects[i].tcard == XASL_PRIVILEGE_OID_TCARD)
+	{
+	  /* the statement does not read it */
+	  continue;
+	}
       change_mvccid = qfile_List_cache_last_change[QFILE_LIST_CACHE_CHANGE_SLOT (&xasl->related_objects[i].oid)];
       if (!MVCCID_IS_VALID (change_mvccid))
 	{

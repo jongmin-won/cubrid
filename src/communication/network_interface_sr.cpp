@@ -97,6 +97,7 @@
 #include "transaction_transient.hpp"
 #include "method_invoke_group.hpp"
 #include "log_manager.h"
+#include "privilege_sr.hpp"
 #include "crypt_opfunc.h"
 #include "flashback.h"
 #include "pl_struct_compile.hpp"
@@ -6555,7 +6556,7 @@ sqmgr_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   PAGE_PTR page_ptr;
   char *aligned_page_buf;
   QUERY_FLAG query_flag;
-  OR_ALIGNED_BUF (OR_INT_SIZE * 7 + OR_PTR_ALIGNED_SIZE + OR_CACHE_TIME_SIZE) a_reply;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 7 + OR_PTR_ALIGNED_SIZE + OR_CACHE_TIME_SIZE + OR_REFUSED_PRIVILEGE_SIZE) a_reply;
   CACHE_TIME clt_cache_time;
   CACHE_TIME srv_cache_time;
   int query_timeout;
@@ -6577,9 +6578,12 @@ sqmgr_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   LOG_TDES *tdes;
   TRAN_STATE tran_state;
   bool is_tran_auto_commit;
+  INT64 statement;
 
-  /* XASL_ID, dbval_cnt, data_size, query_flag, cache time, query_timeout and the number of queries to end */
-  if (!net_check_request_remaining (request, reqlen, request, OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE))
+  /* the statement, XASL_ID, dbval_cnt, data_size, query_flag, cache time, query_timeout and the number of queries to
+   * end */
+  if (!net_check_request_remaining (request, reqlen, request, OR_BIGINT_SIZE + OR_XASL_ID_SIZE + OR_INT_SIZE * 5
+				    + OR_CACHE_TIME_SIZE))
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
       return;
@@ -6595,7 +6599,7 @@ sqmgr_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 
   /* unpack XASL file id (XASL_ID), number of parameter values, size of the recieved data, and query execution mode
    * flag from the request data */
-  ptr = request;
+  ptr = or_unpack_int64 (request, &statement);
   OR_UNPACK_XASL_ID (ptr, &xasl_id);
   ptr = or_unpack_int (ptr, &dbval_cnt);
   ptr = or_unpack_int (ptr, &data_size);
@@ -6656,6 +6660,7 @@ sqmgr_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   /* the request is valid. Set the session state only now, so that a rejected request does not change it. */
   is_tran_auto_commit = IS_TRAN_AUTO_COMMIT (query_flag);
   xsession_set_tran_auto_commit (thread_p, is_tran_auto_commit);
+  privilege_set_statement (thread_p, statement);
 
   CACHE_TIME_RESET (&srv_cache_time);
 
@@ -6819,6 +6824,7 @@ null_list:
   ptr = or_pack_ptr (ptr, query_id);
   /* result cache created time */
   OR_PACK_CACHE_TIME (ptr, &srv_cache_time);
+  ptr = privilege_pack_refused (thread_p, ptr);
 
   if (IS_QUERY_EXECUTE_WITH_COMMIT (query_flag))
     {
@@ -7273,7 +7279,7 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
   char *xasl_stream;
   int xasl_stream_size;
   char *ptr, *var_data, *list_data;
-  OR_ALIGNED_BUF (OR_INT_SIZE * 4 + OR_PTR_ALIGNED_SIZE) a_reply;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 4 + OR_PTR_ALIGNED_SIZE + OR_REFUSED_PRIVILEGE_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   PAGE_PTR page_ptr;
   int page_size;
@@ -7282,6 +7288,7 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
   QUERY_FLAG flag;
   int query_timeout;
   bool is_tran_auto_commit;
+  INT64 statement;
 
   xasl_stream = NULL;
   xasl_stream_size = 0;
@@ -7301,7 +7308,8 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
       goto cleanup;
     }
 
-  ptr = or_unpack_int (request, &var_count);
+  ptr = or_unpack_int64 (request, &statement);
+  ptr = or_unpack_int (ptr, &var_count);
   ptr = or_unpack_int (ptr, &var_datasize);
   ptr = or_unpack_int (ptr, &flag);
   ptr = or_unpack_int (ptr, &query_timeout);
@@ -7319,6 +7327,7 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
 
   is_tran_auto_commit = IS_TRAN_AUTO_COMMIT (flag);
   xsession_set_tran_auto_commit (thread_p, is_tran_auto_commit);
+  privilege_set_statement (thread_p, statement);
 
   /*
    * After this point, xqmgr_prepare_and_execute_query has assumed
@@ -7439,6 +7448,7 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
   ptr = or_pack_int (ptr, page_size);
   ptr = or_pack_int (ptr, dummy_plan_size);
   ptr = or_pack_ptr (ptr, query_id);
+  ptr = privilege_pack_refused (thread_p, ptr);
 
 #if !defined(NDEBUG)
   /* suppress valgrind UMW error */
@@ -7747,6 +7757,100 @@ sqmgr_get_xasl_stmt_info (THREAD_ENTRY *thread_p, unsigned int rid, char *reques
   };
   css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), reply_buffer,
 				     reply_buffer_size, std::move (deleter));
+}
+
+/*
+ * stran_get_auth_epoch - send the authorization epoch now
+ */
+void
+stran_get_auth_epoch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  OR_ALIGNED_BUF (OR_INT64_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  (void) or_pack_int64 (reply, logtb_get_auth_epoch ());
+  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+}
+
+/*
+ * sqmgr_get_granted_privileges - send the privileges granted to a user and its groups on an object
+ */
+void
+sqmgr_get_granted_privileges (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  OID user, object;
+  int type, bits = 0, error_code;
+  char *ptr;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  if (!net_check_request_remaining (request, reqlen, request, OR_OID_SIZE * 2 + OR_INT_SIZE))
+    {
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+  ptr = or_unpack_oid (request, &user);
+  ptr = or_unpack_oid (ptr, &object);
+  ptr = or_unpack_int (ptr, &type);
+
+  error_code = privilege_get_granted (thread_p, &user, type, &object, &bits);
+  if (error_code != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  ptr = or_pack_int (reply, error_code);
+  ptr = or_pack_int (ptr, bits);
+  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+}
+
+/*
+ * sqmgr_check_privileges - decide the privileges of a statement that runs without a plan
+ */
+void
+sqmgr_check_privileges (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  const int line_size = OR_OID_SIZE * 2 + OR_INT_SIZE * 2;
+  std::vector<XASL_PRIVILEGE> privileges;
+  int count = 0, error_code;
+  INT64 statement;
+  bool is_kept;
+  char *ptr = request;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2 + OR_REFUSED_PRIVILEGE_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  if (!net_check_request_remaining (request, reqlen, request, OR_BIGINT_SIZE + OR_INT_SIZE))
+    {
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+  ptr = or_unpack_int64 (ptr, &statement);
+  ptr = or_unpack_int (ptr, &count);
+  if (count < 0 || count > (reqlen - (int) (ptr - request)) / line_size)
+    {
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+  privileges.resize (count);
+  for (XASL_PRIVILEGE &privilege : privileges)
+    {
+      ptr = or_unpack_oid (ptr, &privilege.user);
+      ptr = or_unpack_oid (ptr, &privilege.object);
+      ptr = or_unpack_int (ptr, &privilege.kind);
+      ptr = or_unpack_int (ptr, &privilege.auth);
+    }
+
+  privilege_set_statement (thread_p, statement);
+  error_code = privilege_check_list (thread_p, count, privileges.data (), &is_kept);
+  if (error_code != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  ptr = or_pack_int (reply, is_kept);
+  ptr = or_pack_int (ptr, error_code);
+  ptr = privilege_pack_refused (thread_p, ptr);
+  css_send_data_to_client (thread_p->conn_entry, rid, reply, (int) (ptr - reply));
 }
 
 /*
@@ -8598,9 +8702,9 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
 
   ptr = or_pack_int (ptr, allfind);
 
-  /* the authorization epoch that the transaction's reads see, so that the client can keep the privileges it computed
-   * in an earlier transaction while no authorization change has committed since */
-  auth_epoch = logtb_get_auth_epoch_of_view (thread_p, &auth_own_change);
+  /* the authorization epoch now, so that the client can keep the privileges it computed in an earlier transaction
+   * while no authorization change has committed since */
+  auth_epoch = logtb_get_auth_epoch_and_own_change (thread_p, &auth_own_change);
   ptr = or_pack_int (ptr, auth_own_change ? 1 : 0);
   ptr = or_pack_int64 (ptr, auth_epoch);
 
@@ -13119,11 +13223,54 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
   cubpl::pl_signature sig;
   std::vector < DB_VALUE > args;
   int query_timeout = 0;
-  unpacker.unpack_all (sig, args, query_timeout);
+  XASL_PRIVILEGE privilege;
+  std::int64_t statement;
+  bool is_kept;
+  unpacker.unpack_all (sig, statement, privilege.user, privilege.object, privilege.kind, privilege.auth, args,
+		       query_timeout);
   if (unpacker.has_error ())
     {
       /* the procedure must not run with an argument that could not be read */
       error_code = er_errid ();
+    }
+  else
+    {
+      privilege_set_statement (thread_p, statement);
+      error_code = privilege_check_list (thread_p, 1, &privilege, &is_kept);
+    }
+  if (error_code != NO_ERROR)
+    {
+      if (error_code == ER_QPROC_INVALID_XASLNODE)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_EXECUTE_FAILURE, 0);
+	}
+      (void) return_error_to_client (thread_p, rid);
+
+      packing_packer error_packer;
+      cubmem::extensible_block error_eb;
+      error_packer.set_buffer_and_pack_all (error_eb, er_errid (), std::string (er_msg ()));
+
+      OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_error_reply;
+      int error_size = (int) error_packer.get_current_size ();
+      char *error_data = (char *) malloc (error_size);
+      if (error_data == NULL)
+	{
+	  pr_clear_value_vector (args);
+	  css_send_abort_to_client (thread_p->conn_entry, rid);
+	  return;
+	}
+      char *error_ptr = or_pack_int (OR_ALIGNED_BUF_START (a_error_reply), (int) END_CALLBACK);
+      error_ptr = or_pack_int (error_ptr, error_size);
+      (void) or_pack_int (error_ptr, er_errid ());
+      std::memcpy (error_data, error_eb.get_ptr (), error_size);
+      css_send_reply_and_data_to_client (thread_p->conn_entry, rid, OR_ALIGNED_BUF_START (a_error_reply),
+					 OR_ALIGNED_BUF_SIZE (a_error_reply), error_data, error_size,
+					 [error_data]() noexcept
+      {
+	free (error_data);
+      });
+      pr_clear_value_vector (args);
+      return;
     }
 
   std::vector < std::reference_wrapper < DB_VALUE >> ref_args (args.begin (), args.end ());
@@ -15713,13 +15860,14 @@ send_reply:
     /* The kind's answer rides back so the CAS knows, without naming the consumer,
      * whether this stream's END finishes a statement -- on a failure too, once the
      * factory has run, since it or a first chunk may have put work into the transaction. */
-    OR_ALIGNED_BUF (2 * OR_INT_SIZE + OR_BIGINT_SIZE) a_reply;
+    OR_ALIGNED_BUF (2 * OR_INT_SIZE + OR_BIGINT_SIZE + OR_REFUSED_PRIVILEGE_SIZE) a_reply;
     char *reply = OR_ALIGNED_BUF_START (a_reply);
     char *ptr_reply;
 
     ptr_reply = or_pack_int (reply, error_code);
     ptr_reply = or_pack_int (ptr_reply, (opened != NULL && opened->ends_unit_of_work) ? 1 : 0);
     ptr_reply = or_pack_int64 (ptr_reply, count);
+    ptr_reply = privilege_pack_refused (thread_p, ptr_reply);
     css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
   }
 }
@@ -16131,13 +16279,14 @@ sinternal_lob_dml_end (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
     }
 
   {
-    OR_ALIGNED_BUF (2 * OR_INT_SIZE + OR_BIGINT_SIZE) a_reply;
+    OR_ALIGNED_BUF (2 * OR_INT_SIZE + OR_BIGINT_SIZE + OR_REFUSED_PRIVILEGE_SIZE) a_reply;
     char *reply = OR_ALIGNED_BUF_START (a_reply);
     char *ptr;
 
     ptr = or_pack_int (reply, (int) END_CALLBACK);
     ptr = or_pack_int (ptr, error_code);
     ptr = or_pack_int64 (ptr, count);
+    ptr = privilege_pack_refused (thread_p, ptr);
     css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
   }
 }

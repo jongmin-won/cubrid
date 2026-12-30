@@ -245,6 +245,7 @@ extern unsigned int oid_hash (const void *key_oid, unsigned int htsize);
 extern int oid_compare_equals (const void *key_oid1, const void *key_oid2);
 extern bool oid_check_cached_class_oid (const int cache_id, const OID * oid);
 extern void oid_set_cached_class_oid (const int cache_id, const OID * oid);
+extern const OID *oid_get_cached_class_oid (const int cache_id);
 extern const char *oid_get_cached_class_name (const int cache_id);
 extern bool oid_is_cached_class_oid (const OID * class_oid);
 extern OID *oid_get_rep_read_tran_oid (void);

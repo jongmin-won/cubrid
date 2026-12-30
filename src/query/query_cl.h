@@ -33,6 +33,17 @@
 struct compile_context;
 struct xasl_stream;
 
+extern int query_get_granted_privileges (DB_OBJECT_TYPE type, MOP object, unsigned int *bits);
+extern int query_is_passed (DB_OBJECT_TYPE type, MOP object, unsigned int auth, bool * is_passed);
+extern bool query_is_list_passed (const PT_PRIVILEGE_LIST * list);
+extern int query_check_privileges (PT_PRIVILEGE_LIST * list);
+extern bool query_is_refused (int error);
+extern int query_set_refused_error (int error);
+extern void query_discard_privileges (void);
+extern int query_refresh_privileges (void);
+extern int query_make_execute_privilege (MOP procedure, struct xasl_privilege *privilege);
+extern int query_check_execute_privilege (MOP procedure);
+extern int query_check_object_privileges (DB_OBJECT * object, DB_AUTH auth, int n_names, const char *const *names);
 extern int prepare_query (compile_context * context, xasl_stream * stream);
 extern int execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int var_cnt, const DB_VALUE * varptr,
 			  QFILE_LIST_ID ** list_idp, QUERY_FLAG flag, CACHE_TIME * clt_cache_time,
@@ -72,5 +83,28 @@ extern int prepare_and_execute_query_with_internal_lob_dml (char *stream, int st
 #endif /* CS_MODE */
 extern int prepare_and_execute_query (char *stream, int stream_size, QUERY_ID * query_id, int var_cnt,
 				      DB_VALUE * varptr, QFILE_LIST_ID ** result, QUERY_FLAG flag);
+
+/* *INDENT-OFF* */
+/* the statement that runs while it lives. The statements of its triggers and all the SQL of its procedures belong to
+ * it, so a privilege that it passed is not asked again for each of them. */
+class query_statement_number
+{
+  public:
+    /* is_new(in): a statement of its own even inside another one, as COMMIT and ROLLBACK are */
+    explicit query_statement_number (bool is_call, bool is_new = false);
+    ~query_statement_number ();
+    query_statement_number (const query_statement_number &) = delete;
+    query_statement_number &operator= (const query_statement_number &) = delete;
+
+  private:
+    INT64 m_outer_execution;
+    INT64 m_outer_statement;
+    bool m_is_new;
+};
+
+/* The server keeps what a statement passed until the statement ends (privilege_is_passed ()). These tell it which one a
+ * request belongs to. */
+INT64 query_get_statement ();	/* 0 if none runs, otherwise with its level in the lowest bits */
+/* *INDENT-ON* */
 
 #endif /* _QUERY_CL_H_ */

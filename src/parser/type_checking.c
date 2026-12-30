@@ -20626,6 +20626,21 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	}
       else
 	{
+	  if (!DB_IS_NULL (result))
+	    {
+	      MOP class_mop = sm_find_class (db_get_string (arg1));
+
+	      if (class_mop == NULL)
+		{
+		  PT_ERRORc (parser, o1, er_msg ());
+		  return 0;
+		}
+	      pt_note_privilege (parser, PT_PRIVILEGE_OBJECT, class_mop, DB_AUTH_SELECT);
+	    }
+	  else if (!DB_IS_NULL (arg1) && parser->privileges != NULL)
+	    {
+	      parser->privileges->has_refused_value = true;
+	    }
 	  return 1;
 	}
 

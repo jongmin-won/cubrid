@@ -42,6 +42,8 @@ enum pt_updatability
 };
 typedef enum pt_updatability PT_UPDATABILITY;
 
+extern void mq_note_row_privileges (PARSER_CONTEXT * parser, DB_OBJECT * class_object, DB_AUTH auth, int n_names,
+				    const char *const *names);
 extern PT_NODE *mq_bump_correlation_level (PARSER_CONTEXT * parser, PT_NODE * node, int increment, int match);
 
 extern PT_UPDATABILITY mq_updatable (PARSER_CONTEXT * parser, PT_NODE * statement);

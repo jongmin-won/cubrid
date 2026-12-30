@@ -244,12 +244,12 @@ typedef enum pushable_type PUSHABLE_TYPE;
 static PT_NODE *mq_bump_corr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
 static PT_NODE *mq_bump_corr_post (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
 static PT_NODE *mq_union_bump_correlation (PARSER_CONTEXT * parser, PT_NODE * left, PT_NODE * right);
-static DB_AUTH mq_compute_authorization (DB_OBJECT * class_object);
-static DB_AUTH mq_get_column_authorization (PT_NODE * attrs, DB_AUTH * column_auth, DB_AUTH auth,
-					    const char *column_name, PT_NODE ** next_attr, int *next_position);
+static int mq_find_column_position (PT_NODE * attrs, const char *column_name, PT_NODE ** next_attr, int *next_position);
 static DB_AUTH mq_compute_spec_authorization (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * select_list,
-					      DB_AUTH * column_auth);
-static DB_AUTH mq_compute_query_authorization (PARSER_CONTEXT * parser, PT_NODE * statement, DB_AUTH * column_auth);
+					      DB_AUTH * column_auth, PT_PRIVILEGE_LIST * privileges,
+					      PT_PRIVILEGE_LIST ** column_privileges);
+static DB_AUTH mq_compute_query_authorization (PARSER_CONTEXT * parser, PT_NODE * statement, DB_AUTH * column_auth,
+					       PT_PRIVILEGE_LIST * privileges, PT_PRIVILEGE_LIST ** column_privileges);
 static void mq_set_union_query (PARSER_CONTEXT * parser, PT_NODE * statement, PT_MISC_TYPE is_union);
 static PT_NODE *mq_flatten_union (PARSER_CONTEXT * parser, PT_NODE * statement);
 static PT_NODE *mq_push_expr_to_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_AGG_REWRITE_INFO * info);
@@ -464,7 +464,11 @@ static PT_NODE *mq_fetch_subqueries (PARSER_CONTEXT * parser, PT_NODE * class_, 
 
 static PT_NODE *mq_fetch_subqueries_for_update (PARSER_CONTEXT * parser, PT_NODE * class_, PT_FETCH_AS fetch_as,
 						DB_AUTH what_for, PT_NODE * assignments);
-static void mq_set_executing_user_authorization (DB_OBJECT * class_object, VIEW_CACHE_INFO * view_cache);
+static void mq_note_view_privileges (PARSER_CONTEXT * parser, PT_NODE * class_, VIEW_CACHE_INFO * view_cache,
+				     DB_AUTH what_for, PT_NODE * assignments);
+static void mq_add_view_privileges (PARSER_CONTEXT * parser, PT_PRIVILEGE_LIST * list, PT_NODE * class_,
+				    VIEW_CACHE_INFO * view_cache, DB_AUTH what_for, PT_NODE * assignments);
+static bool mq_check_privileges (const PT_PRIVILEGE_LIST * list);
 static bool mq_check_view_authorization (PARSER_CONTEXT * parser, PT_NODE * class_, VIEW_CACHE_INFO * view_cache,
 					 DB_AUTH what_for, PT_NODE * assignments);
 static DB_AUTH mq_get_statement_auth (PT_NODE * statement, PT_NODE ** assignments);
@@ -798,73 +802,23 @@ mq_union_bump_correlation (PARSER_CONTEXT * parser, PT_NODE * left, PT_NODE * ri
 }
 
 /*
- * mq_compute_authorization() -
- *   return: authorization in terms of the what_for mask
- *   class_object(in):
- */
-static DB_AUTH
-mq_compute_authorization (DB_OBJECT * class_object)
-{
-  DB_AUTH auth = (DB_AUTH) 0;
-  SM_CLASS *class_;
-  unsigned int privilege;
-
-  if (!Au_disable && au_fetch_class_force (class_object, &class_, AU_FETCH_READ) == NO_ERROR
-      && !(class_->flags & SM_CLASSFLAG_SYSTEM))
-    {
-      if (au_get_class_privilege (class_object, &privilege) == NO_ERROR)
-	{
-	  auth = (DB_AUTH) (privilege & (DB_AUTH_SELECT | DB_AUTH_INSERT | DB_AUTH_UPDATE | DB_AUTH_DELETE));
-	}
-      return auth;
-    }
-
-  /* a missing authorization is not an error of the statement */
-  er_stack_push ();
-
-  if (db_check_authorization (class_object, DB_AUTH_SELECT) == NO_ERROR)
-    {
-      auth = (DB_AUTH) (auth + DB_AUTH_SELECT);
-    }
-  if (db_check_authorization (class_object, DB_AUTH_INSERT) == NO_ERROR)
-    {
-      auth = (DB_AUTH) (auth + DB_AUTH_INSERT);
-    }
-  if (db_check_authorization (class_object, DB_AUTH_UPDATE) == NO_ERROR)
-    {
-      auth = (DB_AUTH) (auth + DB_AUTH_UPDATE);
-    }
-  if (db_check_authorization (class_object, DB_AUTH_DELETE) == NO_ERROR)
-    {
-      auth = (DB_AUTH) (auth + DB_AUTH_DELETE);
-    }
-
-  er_stack_pop ();
-
-  return auth;
-}
-
-/*
- * mq_get_column_authorization() - authorization on the class a column of a view or a derived table comes from
- *   return: the column's authorization, or auth when the column has none
+ * mq_find_column_position() - position of a column of a view or a derived table in its column authorizations
+ *   return: the position, -1 if there is no such column
  *   attrs(in): columns of the view or the derived table
- *   column_auth(in): authorization of each of attrs, NULL if not computed
- *   auth(in): authorization on every class the view or the derived table reads
  *   column_name(in): name of a column
  *   next_attr(in/out): the attribute to start the search from, NULL for the first. Set to the one after the
  *                      column found, so that columns looked up in the order of attrs are found without a rescan.
  *   next_position(in/out): the position of next_attr
  */
-static DB_AUTH
-mq_get_column_authorization (PT_NODE * attrs, DB_AUTH * column_auth, DB_AUTH auth, const char *column_name,
-			     PT_NODE ** next_attr, int *next_position)
+static int
+mq_find_column_position (PT_NODE * attrs, const char *column_name, PT_NODE ** next_attr, int *next_position)
 {
   PT_NODE *start, *attr;
   int position;
 
-  if (column_auth == NULL || attrs == NULL || column_name == NULL)
+  if (attrs == NULL || column_name == NULL)
     {
-      return auth;
+      return -1;
     }
 
   start = (*next_attr != NULL) ? *next_attr : attrs;
@@ -887,7 +841,7 @@ mq_get_column_authorization (PT_NODE * attrs, DB_AUTH * column_auth, DB_AUTH aut
 	    {
 	      *next_attr = attr->next;
 	      *next_position = position + 1;
-	      return column_auth[position];
+	      return position;
 	    }
 	  position++;
 	}
@@ -895,20 +849,23 @@ mq_get_column_authorization (PT_NODE * attrs, DB_AUTH * column_auth, DB_AUTH aut
     }
   while (attr != start);
 
-  return auth;
+  return -1;
 }
 
 /*
- * mq_compute_spec_authorization() - authorization of the current user on what a FROM spec reads
+ * mq_compute_spec_authorization() - authorization that the queries of a FROM spec leave on what it reads
  *   return: authorization intersection of the classes the spec reads
  *   parser(in):
  *   spec(in):
  *   select_list(in): select list of the query of the spec
  *   column_auth(in/out): authorization of each select list column, NULL if not needed. The columns of the spec get
  *                        the authorization on the class they come from.
+ *   privileges(in/out): the classes and the views the spec reads are added
+ *   column_privileges(in/out): the same for each select list column, NULL if column_auth is
  */
 static DB_AUTH
-mq_compute_spec_authorization (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * select_list, DB_AUTH * column_auth)
+mq_compute_spec_authorization (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * select_list, DB_AUTH * column_auth,
+			       PT_PRIVILEGE_LIST * privileges, PT_PRIVILEGE_LIST ** column_privileges)
 {
   PT_NODE *flat;
   PT_NODE *column;
@@ -916,15 +873,15 @@ mq_compute_spec_authorization (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE 
   PT_NODE *query = NULL;
   PARSER_CONTEXT *query_cache;
   DB_AUTH *query_column_auth = NULL;
+  PT_PRIVILEGE_LIST *query_privileges = NULL;
+  PT_PRIVILEGE_LIST **query_column_privileges = NULL;
   DB_AUTH auth = DB_AUTH_ALL;
-  DB_AUTH class_auth;
-  int i, position;
+  int i, position, column_position;
 
   if (PT_SPEC_IS_ENTITY (spec))
     {
       for (flat = spec->info.spec.flat_entity_list; flat != NULL; flat = flat->next)
 	{
-	  class_auth = mq_compute_authorization (flat->info.name.db_object);
 	  query_cache = NULL;
 	  if (mq_translatable_class (parser, flat) && mq_fetch_subqueries (parser, flat, &query_cache) == NULL)
 	    {
@@ -935,10 +892,11 @@ mq_compute_spec_authorization (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE 
 	      query_cache = NULL;
 	    }
 
-	  auth = (DB_AUTH) (auth & class_auth);
+	  pt_add_privilege (parser, privileges, Au_user, PT_PRIVILEGE_OBJECT, flat->info.name.db_object, DB_AUTH_NONE);
 	  if (query_cache != NULL)
 	    {
 	      auth = (DB_AUTH) (auth & query_cache->view_cache->authorization);
+	      pt_add_privileges (parser, privileges, query_cache->view_cache->owner_privileges, DB_AUTH_NONE);
 	    }
 
 	  attr = NULL;
@@ -948,14 +906,22 @@ mq_compute_spec_authorization (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE 
 	    {
 	      if (column->node_type == PT_NAME && column->info.name.spec_id == spec->info.spec.id)
 		{
-		  column_auth[i] = (DB_AUTH) (column_auth[i] & class_auth);
+		  pt_add_privilege (parser, column_privileges[i], Au_user, PT_PRIVILEGE_OBJECT,
+				    flat->info.name.db_object, DB_AUTH_NONE);
 		  if (query_cache != NULL)
 		    {
-		      column_auth[i] = (DB_AUTH) (column_auth[i] & mq_get_column_authorization
-						  (query_cache->view_cache->attrs,
-						   query_cache->view_cache->column_authorization,
-						   query_cache->view_cache->authorization, column->info.name.original,
-						   &attr, &position));
+		      VIEW_CACHE_INFO *view = query_cache->view_cache;
+
+		      column_position =
+			mq_find_column_position (view->attrs, column->info.name.original, &attr, &position);
+		      column_auth[i] =
+			(DB_AUTH) (column_auth[i] & ((view->column_authorization != NULL && column_position >= 0)
+						     ? view->column_authorization[column_position]
+						     : view->authorization));
+		      pt_add_privileges (parser, column_privileges[i],
+					 (view->column_privileges != NULL && column_position >= 0)
+					 ? view->column_privileges[column_position] : view->owner_privileges,
+					 DB_AUTH_NONE);
 		    }
 		}
 	    }
@@ -985,8 +951,14 @@ mq_compute_spec_authorization (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE 
 		  >= pt_length_of_select_list (pt_get_select_list (parser, query), EXCLUDE_HIDDEN_COLUMNS));
 	  query_column_auth =
 	    (DB_AUTH *) parser_alloc (parser, pt_length_of_list (spec->info.spec.as_attr_list) * sizeof (DB_AUTH));
+	  query_column_privileges =
+	    (PT_PRIVILEGE_LIST **) parser_alloc (parser, pt_length_of_list (spec->info.spec.as_attr_list)
+						 * sizeof (PT_PRIVILEGE_LIST *));
 	}
-      auth = mq_compute_query_authorization (parser, query, query_column_auth);
+      query_privileges = pt_new_privilege_list (parser, true);
+      auth = mq_compute_query_authorization (parser, query, query_column_auth, query_privileges,
+					     query_column_privileges);
+      pt_add_privileges (parser, privileges, query_privileges, DB_AUTH_NONE);
     }
 
   attr = NULL;
@@ -996,10 +968,15 @@ mq_compute_spec_authorization (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE 
     {
       if (column->node_type == PT_NAME && column->info.name.spec_id == spec->info.spec.id)
 	{
-	  column_auth[i] = (DB_AUTH) (column_auth[i] & mq_get_column_authorization (spec->info.spec.as_attr_list,
-										    query_column_auth, auth,
-										    column->info.name.original,
-										    &attr, &position));
+	  column_position = (query_column_auth != NULL)
+	    ? mq_find_column_position (spec->info.spec.as_attr_list, column->info.name.original, &attr, &position) : -1;
+	  column_auth[i] = (DB_AUTH) (column_auth[i] & (column_position >= 0 ? query_column_auth[column_position]
+							: auth));
+	  if (query_privileges != NULL)
+	    {
+	      pt_add_privileges (parser, column_privileges[i], column_position >= 0
+				 ? query_column_privileges[column_position] : query_privileges, DB_AUTH_NONE);
+	    }
 	}
     }
 
@@ -1012,9 +989,12 @@ mq_compute_spec_authorization (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE 
  *   parser(in):
  *   statement(in):
  *   column_auth(out): authorization of each select list column, NULL if not needed
+ *   privileges(in/out): the classes and the views the query reads are added
+ *   column_privileges(out): the same for each select list column, NULL if column_auth is
  */
 static DB_AUTH
-mq_compute_query_authorization (PARSER_CONTEXT * parser, PT_NODE * statement, DB_AUTH * column_auth)
+mq_compute_query_authorization (PARSER_CONTEXT * parser, PT_NODE * statement, DB_AUTH * column_auth,
+				PT_PRIVILEGE_LIST * privileges, PT_PRIVILEGE_LIST ** column_privileges)
 {
   PT_NODE *spec;
   PT_NODE *column;
@@ -1025,6 +1005,7 @@ mq_compute_query_authorization (PARSER_CONTEXT * parser, PT_NODE * statement, DB
        column != NULL && !column->flag.is_hidden_column; column = column->next, i++)
     {
       column_auth[i] = DB_AUTH_ALL;
+      column_privileges[i] = pt_new_privilege_list (parser, true);
     }
 
   switch (statement->node_type)
@@ -1042,14 +1023,15 @@ mq_compute_query_authorization (PARSER_CONTEXT * parser, PT_NODE * statement, DB
 	  for (; spec != NULL; spec = spec->next)
 	    {
 	      auth = (DB_AUTH) (auth & mq_compute_spec_authorization (parser, spec, statement->info.query.q.select.list,
-								      column_auth));
+								      column_auth, privileges, column_privileges));
 	    }
 	}
       break;
 
     case PT_UNION:
-      auth = mq_compute_query_authorization (parser, statement->info.query.q.union_.arg1, NULL);
-      auth = (DB_AUTH) (auth & mq_compute_query_authorization (parser, statement->info.query.q.union_.arg2, NULL));
+      auth = mq_compute_query_authorization (parser, statement->info.query.q.union_.arg1, NULL, privileges, NULL);
+      auth = (DB_AUTH) (auth & mq_compute_query_authorization (parser, statement->info.query.q.union_.arg2, NULL,
+							       privileges, NULL));
       break;
 
     case PT_DIFFERENCE:
@@ -1075,6 +1057,7 @@ mq_compute_query_authorization (PARSER_CONTEXT * parser, PT_NODE * statement, DB
       if (spec == NULL || spec->info.spec.id != column->info.name.spec_id)
 	{
 	  column_auth[i] = auth;
+	  column_privileges[i] = privileges;
 	}
     }
 
@@ -4445,6 +4428,7 @@ mq_check_authorization_path_entities (PARSER_CONTEXT * parser, PT_NODE * class_s
 			   db_get_class_name (entity->info.name.db_object));
 	      return error;
 	    }
+	  pt_note_privilege (parser, PT_PRIVILEGE_OBJECT, entity->info.name.db_object, (DB_AUTH) what_for);
 
 	  if ((path_spec->info.spec.flag & PT_SPEC_FLAG_CLICK_COUNTER_TARGET)
 	      && ((int) class_spec->info.spec.auth_bypass_mask & DB_AUTH_UPDATE) != DB_AUTH_UPDATE)
@@ -4457,6 +4441,7 @@ mq_check_authorization_path_entities (PARSER_CONTEXT * parser, PT_NODE * class_s
 			       db_get_class_name (entity->info.name.db_object));
 		  return error;
 		}
+	      pt_note_privilege (parser, PT_PRIVILEGE_OBJECT, entity->info.name.db_object, DB_AUTH_UPDATE);
 	    }
 	}
 
@@ -4652,6 +4637,11 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 				   db_get_class_name (my_class->info.name.db_object));
 		      return NULL;
 		    }
+		  if (!skip_auth_check)
+		    {
+		      pt_note_privilege (parser, PT_PRIVILEGE_OBJECT, my_class->info.name.db_object,
+					 (DB_AUTH) what_for);
+		    }
 		  if (check_click_counter_update_auth
 		      && db_check_authorization (my_class->info.name.db_object, DB_AUTH_UPDATE) != NO_ERROR)
 		    {
@@ -4659,6 +4649,10 @@ mq_translate_tree (PARSER_CONTEXT * parser, PT_NODE * tree, PT_NODE * spec_list,
 				   get_authorization_name (DB_AUTH_UPDATE),
 				   db_get_class_name (my_class->info.name.db_object));
 		      return NULL;
+		    }
+		  if (check_click_counter_update_auth)
+		    {
+		      pt_note_privilege (parser, PT_PRIVILEGE_OBJECT, my_class->info.name.db_object, DB_AUTH_UPDATE);
 		    }
 		  my_class->next = real_classes;
 		  real_classes = my_class;
@@ -10019,6 +10013,7 @@ mq_check_merge_select_authorization (PARSER_CONTEXT * parser, PT_NODE * merge_st
 		       db_get_class_name (into_class));
 	  return error;
 	}
+      mq_note_row_privileges (parser, into_class, DB_AUTH_SELECT, 0, NULL);
     }
 
   if (using_spec == NULL)
@@ -10037,6 +10032,7 @@ mq_check_merge_select_authorization (PARSER_CONTEXT * parser, PT_NODE * merge_st
 			   get_authorization_name (DB_AUTH_SELECT), db_get_class_name (entity->info.name.db_object));
 	      return error;
 	    }
+	  mq_note_row_privileges (parser, entity->info.name.db_object, DB_AUTH_SELECT, 0, NULL);
 	}
     }
 
@@ -10182,6 +10178,7 @@ mq_translate_merge (PARSER_CONTEXT * parser, PT_NODE * merge_statement)
       for (entity = views; entity != NULL; entity = entity->next)
 	{
 	  parser->flag.expanded_vclass = 1;
+	  mq_note_row_privileges (parser, entity->info.name.db_object, DB_AUTH_SELECT, 0, NULL);
 	  mq_mark_sp_call (parser, mq_fetch_subqueries (parser, entity, NULL));
 	}
       parser_free_tree (parser, views);
@@ -10759,6 +10756,10 @@ mq_translate_local (PARSER_CONTEXT * parser, PT_NODE * statement, void *void_arg
       break;
 
     case PT_SPEC:
+      /* the join has its condition, and an execution that resolves the names again would find the columns of the class
+       * under the view */
+      statement->info.spec.natural = false;
+
       if (statement->info.spec.derived_table_type == PT_IS_SUBQUERY
 	  && PT_IS_SELECT (statement->info.spec.derived_table)
 	  && PT_IS_ORDER_DEPENDENT (statement->info.spec.derived_table))
@@ -11048,17 +11049,97 @@ mq_get_statement_auth (PT_NODE * statement, PT_NODE ** assignments)
 }
 
 /*
- * mq_set_executing_user_authorization() - compute the authorization of the executing user on a view and keep it in
- *                                         the view cache
+ * mq_add_view_privileges() - add what a statement asks of a view to a list: the current user on the view, and the
+ *                            owners on what the view reads
  *   return: none
- *   class_object(in): the view
- *   view_cache(in/out): the view's cache
+ *   list(in/out):
+ *   the other arguments are those of mq_check_view_authorization ()
  */
 static void
-mq_set_executing_user_authorization (DB_OBJECT * class_object, VIEW_CACHE_INFO * view_cache)
+mq_add_view_privileges (PARSER_CONTEXT * parser, PT_PRIVILEGE_LIST * list, PT_NODE * class_,
+			VIEW_CACHE_INFO * view_cache, DB_AUTH what_for, PT_NODE * assignments)
 {
-  view_cache->executing_user_authorization = mq_compute_authorization (class_object);
-  view_cache->executing_user = db_get_user ();
+  PT_ASSIGNMENTS_HELPER ea;
+  PT_NODE *lhs, *attr = NULL;
+  int position = 0, column_position;
+  bool found = false, is_whole = (view_cache->column_privileges == NULL);
+
+  pt_add_privilege (parser, list, Au_user, PT_PRIVILEGE_OBJECT, class_->info.name.db_object, what_for);
+  if (what_for & ~DB_AUTH_UPDATE)
+    {
+      pt_add_privileges (parser, list, view_cache->owner_privileges, (DB_AUTH) (what_for & ~DB_AUTH_UPDATE));
+    }
+  if (!(what_for & DB_AUTH_UPDATE))
+    {
+      return;
+    }
+
+  pt_init_assignments_helper (parser, &ea, assignments);
+  while (!is_whole && (lhs = pt_get_next_assignment (&ea)) != NULL)
+    {
+      if (lhs->node_type != PT_NAME || lhs->info.name.meta_class == PT_META_ATTR)
+	{
+	  is_whole = true;
+	}
+      else if (lhs->info.name.spec_id == class_->info.name.spec_id)
+	{
+	  found = true;
+	  column_position = mq_find_column_position (view_cache->attrs, lhs->info.name.original, &attr, &position);
+	  if (column_position < 0)
+	    {
+	      is_whole = true;
+	    }
+	  else
+	    {
+	      pt_add_privileges (parser, list, view_cache->column_privileges[column_position], DB_AUTH_UPDATE);
+	    }
+	}
+    }
+  if (is_whole || !found)
+    {
+      pt_add_privileges (parser, list, view_cache->owner_privileges, DB_AUTH_UPDATE);
+    }
+}
+
+/*
+ * mq_check_privileges() - whether every user of a list has the privileges that its lines ask
+ *   return: true if they have
+ *   list(in): lines on classes and views
+ */
+static bool
+mq_check_privileges (const PT_PRIVILEGE_LIST * list)
+{
+  const PT_PRIVILEGE *privilege;
+  MOP save_user = Au_user;
+  int error = NO_ERROR;
+
+  /* the caller reports the refusal */
+  er_stack_push ();
+  for (privilege = list->first; privilege != NULL && error == NO_ERROR; privilege = privilege->next)
+    {
+      if (!ws_is_same_object (privilege->user, Au_user))
+	{
+	  error = AU_SET_USER (privilege->user);
+	}
+      if (error == NO_ERROR)
+	{
+	  error = db_check_authorization (privilege->object, privilege->auth);
+	}
+    }
+  if (!ws_is_same_object (save_user, Au_user))
+    {
+      (void) AU_SET_USER (save_user);
+    }
+  if (er_stmt_fail_blocks_request ())
+    {
+      er_stack_pop_and_keep_error ();
+    }
+  else
+    {
+      er_stack_pop ();
+    }
+
+  return error == NO_ERROR;
 }
 
 /*
@@ -11075,19 +11156,14 @@ static bool
 mq_check_view_authorization (PARSER_CONTEXT * parser, PT_NODE * class_, VIEW_CACHE_INFO * view_cache,
 			     DB_AUTH what_for, PT_NODE * assignments)
 {
-  DB_AUTH executing_user_auth;
   DB_AUTH owner_auth = view_cache->authorization;
+  PT_PRIVILEGE_LIST *privileges;
+  bool is_authorized;
 
   if (Au_disable)
     {
       return true;
     }
-
-  if (view_cache->executing_user == NULL || !ws_is_same_object (view_cache->executing_user, db_get_user ()))
-    {
-      mq_set_executing_user_authorization (class_->info.name.db_object, view_cache);
-    }
-  executing_user_auth = view_cache->executing_user_authorization;
 
   if ((what_for & DB_AUTH_UPDATE) && assignments != NULL && view_cache->column_authorization != NULL)
     {
@@ -11139,7 +11215,103 @@ mq_check_view_authorization (PARSER_CONTEXT * parser, PT_NODE * class_, VIEW_CAC
 	}
     }
 
-  return (executing_user_auth & what_for) == what_for && (owner_auth & what_for) == what_for;
+  if ((owner_auth & what_for) != what_for)
+    {
+      return false;
+    }
+
+  privileges = pt_new_privilege_list (parser, true);
+  mq_add_view_privileges (parser, privileges, class_, view_cache, what_for, assignments);
+  is_authorized = mq_check_privileges (privileges);
+  pt_free_privilege_list (parser, privileges);
+
+  return is_authorized;
+}
+
+/*
+ * mq_note_view_privileges() - add what a check of mq_check_view_authorization () that passed needs to the list of the
+ *                             current compilation
+ *   return: none
+ *   the arguments are those of mq_check_view_authorization ()
+ */
+static void
+mq_note_view_privileges (PARSER_CONTEXT * parser, PT_NODE * class_, VIEW_CACHE_INFO * view_cache, DB_AUTH what_for,
+			 PT_NODE * assignments)
+{
+  const PT_PRIVILEGE *privilege;
+
+  if (parser == NULL || parser->privileges == NULL)
+    {
+      return;
+    }
+
+  if (!parser->privileges->is_collected)
+    {
+      for (privilege = view_cache->translated_privileges->first; privilege != NULL; privilege = privilege->next)
+	{
+	  if (privilege->kind == PT_PRIVILEGE_SERVER)
+	    {
+	      pt_add_privilege (parser, parser->privileges, privilege->user, privilege->kind, privilege->object,
+				privilege->auth);
+	    }
+	}
+      return;
+    }
+
+  pt_add_privileges (parser, parser->privileges, view_cache->translated_privileges, DB_AUTH_NONE);
+  if (!pt_is_collecting_privileges (parser))
+    {
+      return;
+    }
+
+  mq_add_view_privileges (parser, parser->privileges, class_, view_cache, what_for, assignments);
+}
+
+/*
+ * mq_note_row_privileges () - add what a request on a row of a class or a view needs to the list of the parser
+ *   return: none
+ *   class_object(in):
+ *   auth(in):
+ *   n_names(in): number of columns the request writes, 0 if it writes none
+ *   names(in):
+ */
+void
+mq_note_row_privileges (PARSER_CONTEXT * parser, DB_OBJECT * class_object, DB_AUTH auth, int n_names,
+			const char *const *names)
+{
+  PARSER_CONTEXT *query_cache;
+  VIEW_CACHE_INFO *view_cache;
+  PT_NODE class_;
+  PT_NODE *attr = NULL;
+  int position = 0;
+
+  pt_note_privilege (parser, PT_PRIVILEGE_OBJECT, class_object, auth);
+  if (db_is_vclass (class_object) <= 0 || !pt_is_collecting_privileges (parser))
+    {
+      return;
+    }
+  query_cache = sm_virtual_queries (parser, class_object);
+  if (query_cache == NULL || pt_has_error (query_cache) || query_cache->view_cache == NULL)
+    {
+      return;
+    }
+  view_cache = query_cache->view_cache;
+
+  parser_init_node (&class_, PT_NAME);
+  class_.info.name.db_object = class_object;
+  if (n_names > 0 && view_cache->column_privileges != NULL)
+    {
+      for (int i = 0; i < n_names; i++)
+	{
+	  int column = mq_find_column_position (view_cache->attrs, names[i], &attr, &position);
+
+	  pt_add_privileges (parser, parser->privileges,
+			     column < 0 ? view_cache->owner_privileges : view_cache->column_privileges[column],
+			     DB_AUTH_UPDATE);
+	}
+      auth = (DB_AUTH) (auth & ~DB_AUTH_UPDATE);
+    }
+  mq_note_view_privileges (parser, &class_, view_cache, auth, NULL);
 }
 
 /*
@@ -11175,6 +11347,7 @@ mq_fetch_subqueries (PARSER_CONTEXT * parser, PT_NODE * class_, PARSER_CONTEXT *
 		      db_get_class_name (class_->info.name.db_object));
 	  return NULL;
 	}
+      mq_note_view_privileges (parser, class_, query_cache->view_cache, DB_AUTH_SELECT, NULL);
 
       if (parser != NULL && query_cache->error_msgs != NULL)
 	{
@@ -11634,7 +11807,7 @@ mq_find_attribute_after (DB_OBJECT * class_object, DB_ATTRIBUTE * prev, const ch
  *   parser(in):
  *   class_object(in):
  *   attributes(in):
- *   view_cache(in/out): the cache to get the authorization of the view owner, or NULL
+ *   view_cache(in/out): the cache to get the authorization and the privileges the view needs, or NULL
  */
 static PT_NODE *
 mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_NODE * attributes,
@@ -11650,6 +11823,7 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
   int local_check;
   bool spec_has_sp_call;
   DB_AUTH *column_auth = NULL;
+  PT_PRIVILEGE_LIST **column_privileges = NULL;
   bool is_first_spec = true;
 
   if (db_is_class (class_object))
@@ -11740,10 +11914,17 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
 		(DB_AUTH *) parser_alloc (parser,
 					  pt_length_of_select_list (pt_get_select_list (parser, query_spec),
 								    EXCLUDE_HIDDEN_COLUMNS) * sizeof (DB_AUTH));
+	      column_privileges =
+		(PT_PRIVILEGE_LIST **) parser_alloc (parser,
+						     pt_length_of_select_list (pt_get_select_list (parser, query_spec),
+									       EXCLUDE_HIDDEN_COLUMNS)
+						     * sizeof (PT_PRIVILEGE_LIST *));
 	    }
 
 	  view_cache->authorization =
-	    (DB_AUTH) (view_cache->authorization & mq_compute_query_authorization (parser, query_spec, column_auth));
+	    (DB_AUTH) (view_cache->authorization
+		       & mq_compute_query_authorization (parser, query_spec, column_auth, view_cache->owner_privileges,
+							 column_privileges));
 	}
 
       /* rewrite the CTEs of the query spec as derived tables, as mq_translate_helper () does for the main query */
@@ -11788,10 +11969,13 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
 
       local_query = pt_add_row_oid_name (parser, local_query);
 
-      if (mq_set_types (parser, local_query, attributes, class_object, cascaded_check) != NULL && column_auth != NULL
-	  && !(view_cache->authorization & DB_AUTH_UPDATE))
+      if (mq_set_types (parser, local_query, attributes, class_object, cascaded_check) != NULL && column_auth != NULL)
 	{
-	  view_cache->column_authorization = column_auth;
+	  view_cache->column_privileges = column_privileges;
+	  if (!(view_cache->authorization & DB_AUTH_UPDATE))
+	    {
+	      view_cache->column_authorization = column_auth;
+	    }
 	}
 
       /* Reset references to positions in query_spec_string for each node in this tree. These nodes will be used in
@@ -12082,8 +12266,9 @@ mq_virtual_queries (DB_OBJECT * class_object)
   symbols->nested_views = NULL;
   symbols->authorization = DB_AUTH_ALL;
   symbols->column_authorization = NULL;
-  symbols->executing_user = NULL;
-  symbols->executing_user_authorization = DB_AUTH_NONE;
+  symbols->translated_privileges = parser->privileges = pt_new_privilege_list (parser, true);
+  symbols->owner_privileges = pt_new_privilege_list (parser, true);
+  symbols->column_privileges = NULL;
   symbols->compiled_without_auth = Au_disable ? true : false;
 
   if (statements)
@@ -12109,11 +12294,6 @@ mq_virtual_queries (DB_OBJECT * class_object)
 
 	  statements[0]->info.query.q.select.list = NULL;
 	  parser_free_tree (parser, statements[0]);
-
-	  if (!Au_disable)
-	    {
-	      mq_set_executing_user_authorization (class_object, symbols);
-	    }
 
 	  if (!ws_is_same_object (owner, me))
 	    {
@@ -17482,6 +17662,7 @@ mq_fetch_subqueries_for_update_local (PARSER_CONTEXT * parser, PT_NODE * class_,
 		       get_authorization_name (what_for), db_get_class_name (class_->info.name.db_object));
 	  return NULL;
 	}
+      mq_note_view_privileges (parser, class_, query_cache->view_cache, what_for, assignments);
       if (parser != NULL && query_cache->error_msgs != NULL)
 	{
 	  mq_copy_view_error_msgs (parser, query_cache);
@@ -18053,6 +18234,7 @@ mq_oid (PARSER_CONTEXT * parser, PT_NODE * spec)
   PT_NODE *error_msgs = parser->error_msgs;
   int save;
   DB_OBJECT *virt_class;
+  PT_PRIVILEGE_LIST *privileges = parser->privileges;
 
   /* DO NOT RETURN FROM WITHIN THE BODY OF THIS PROCEDURE */
   AU_SAVE_AND_DISABLE (save);
@@ -18064,6 +18246,7 @@ mq_oid (PARSER_CONTEXT * parser, PT_NODE * spec)
   virt_class = real->info.name.virt_object;
 
   parser->error_msgs = NULL;
+  parser->privileges = NULL;	/* it only looks for the expression */
 
   expr =
     mq_fetch_expression_for_real_class_update (parser, virt_class, &attr, real, PT_NORMAL_SELECT, DB_AUTH_ALL, NULL);
@@ -18071,6 +18254,7 @@ mq_oid (PARSER_CONTEXT * parser, PT_NODE * spec)
   /* in case it was NOT updatable just return NULL, no error */
   parser_free_tree (parser, parser->error_msgs);
   parser->error_msgs = error_msgs;
+  parser->privileges = privileges;
 
   expr = parser_copy_tree (parser, expr);
 
@@ -18362,6 +18546,11 @@ mq_get_default_class (MQ_DEFAULT_LOOKUP * lookup, DB_OBJECT * class_object)
 	      /* a view that cannot be translated has its error set when the statement is translated */
 	      er_stack_push ();
 	      query_cache = sm_virtual_queries (parser, class_object);
+	      if (er_stmt_fail_blocks_request ())
+		{
+		  er_stack_pop_and_keep_error ();
+		  return NULL;
+		}
 	      er_stack_pop ();
 	    }
 	}
@@ -18383,7 +18572,7 @@ mq_get_default_class (MQ_DEFAULT_LOOKUP * lookup, DB_OBJECT * class_object)
   entry = &lookup->classes[lookup->n_classes];
   entry->class_object = class_object;
   entry->is_vclass = is_vclass;
-  entry->info = (query_cache != NULL) ? query_cache->view_cache : NULL;
+  entry->info = (query_cache != NULL && !pt_has_error (query_cache)) ? query_cache->view_cache : NULL;
   entry->atts = NULL;
   entry->n_atts = 0;
 

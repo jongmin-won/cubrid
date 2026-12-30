@@ -373,6 +373,10 @@ namespace cubthread
       } work;
 #endif
       std::atomic_int m_qlist_count;
+      /* the privilege the last execution of the request was refused for, refused_kind -1 for none */
+      OID refused_object;
+      int refused_kind;
+      int refused_auth;
       int read_ovfl_pages_count; // For Vacuum only.
 
       cubload::driver *m_loaddb_driver;

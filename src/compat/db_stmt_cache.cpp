@@ -216,29 +216,6 @@ namespace stmt_cache
     return record_of (session)->kept;
   }
 
-  /* the class locks a new compilation's class prefetch takes (pt_class_pre_fetch ()), in one request that also brings
-   * the classes: finding them by name afterwards stays in the workspace. The repeatable read lock is left to
-   * lock_rep_read (). */
-  static bool
-  lock_classes (PARSER_CONTEXT *parser)
-  {
-    try
-      {
-	/* no count optimization flag, which sends the hint to the server even for locked classes: an execution that
-	 * counts loads the class statistics it needs itself (qexec_evaluate_aggregates_optimize ()) */
-	std::vector<LOCK> locks (parser->num_lcks_classes, SCH_S_LOCK);
-	std::vector<LC_PREFETCH_FLAGS> flags (parser->num_lcks_classes, LC_PREF_FLAG_LOCK);
-
-	return locator_lockhint_classes (parser->num_lcks_classes, (const char **) parser->lcks_classes, locks.data (),
-					 parser->lcks_need_subclasses, flags.data (), true, NULL_LOCK)
-	       == LC_CLASSNAME_EXIST;
-      }
-    catch (const std::bad_alloc &)
-      {
-	return false;
-      }
-  }
-
   /* whether a kept compilation is what a new one would be in a later transaction than the one it was last checked in:
    * the same privileges on the classes it locked, none of which another client changed or dropped since */
   static bool
@@ -253,7 +230,9 @@ namespace stmt_cache
 	return true;
       }
     /* recorded from the compilation at PREPARE; the one an execution compiled for its values locks the same classes */
-    if (parser->num_lcks_classes != record->num_classes || !lock_classes (parser))
+    if (parser->num_lcks_classes != record->num_classes
+	|| pt_lock_classes (session->statements[0], parser->num_lcks_classes, parser->lcks_classes,
+			    parser->lcks_need_subclasses) != DB_CLASS_NOT_MODIFIED)
       {
 	return false;
       }

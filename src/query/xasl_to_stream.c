@@ -348,7 +348,9 @@ xts_map_xasl_to_stream (const XASL_NODE * xasl_tree, XASL_STREAM * stream)
     + sizeof (int)		/* xasl->n_write_oid_list */
     + sizeof (OID) * xasl_tree->n_write_oid_list	/* xasl->write_class_oid_list */
     + sizeof (int)		/* xasl->n_read_oid_list */
-    + sizeof (OID) * xasl_tree->n_read_oid_list;	/* xasl->read_class_oid_list */
+    + sizeof (OID) * xasl_tree->n_read_oid_list	/* xasl->read_class_oid_list */
+    + sizeof (int)		/* xasl->n_privileges */
+    + (2 * sizeof (OID) + 2 * sizeof (int)) * xasl_tree->n_privileges;	/* xasl->privileges */
 
   offset = sizeof (int)		/* [size of header data] */
     + header_size		/* [header data] */
@@ -398,6 +400,14 @@ xts_map_xasl_to_stream (const XASL_NODE * xasl_tree, XASL_STREAM * stream)
   for (i = 0; i < xasl_tree->n_read_oid_list; i++)
     {
       p = or_pack_oid (p, &xasl_tree->read_class_oid_list[i]);
+    }
+  p = or_pack_int (p, xasl_tree->n_privileges);
+  for (i = 0; i < xasl_tree->n_privileges; i++)
+    {
+      p = or_pack_oid (p, &xasl_tree->privileges[i].user);
+      p = or_pack_oid (p, &xasl_tree->privileges[i].object);
+      p = or_pack_int (p, xasl_tree->privileges[i].kind);
+      p = or_pack_int (p, xasl_tree->privileges[i].auth);
     }
 
   /* set body size of new XASL format */

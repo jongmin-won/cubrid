@@ -23,6 +23,7 @@
 #include "error_manager.h"
 #include "internal_lob_dml_session.hpp"
 #include "network_interface_sr.h"
+#include "privilege_sr.hpp"
 #include "query_list.h"
 #include "query_manager.h"
 #include "stream_to_xasl.h"
@@ -197,6 +198,7 @@ internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int
   CACHE_TIME client_cache_time;
   int query_timeout;
   int slot_count;
+  INT64 statement;
   std::vector<internal_lob_dml_slot_config> slot_configs;
   internal_lob_xasl_dml_context *context = NULL;
   internal_lob_dml_session *session = NULL;
@@ -208,7 +210,7 @@ internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int
   *error_code = NO_ERROR;
   ptr = const_cast<char *> (config);
   end = ptr + config_len;
-  if (config_len < OR_INT_SIZE + OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE)
+  if (config_len < OR_INT_SIZE + OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE + OR_INT64_SIZE)
     {
       return internal_lob_dml_config_error (error_code, "incomplete LOB DML configuration");
     }
@@ -221,6 +223,8 @@ internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int
   OR_UNPACK_CACHE_TIME (ptr, &client_cache_time);
   ptr = or_unpack_int (ptr, &query_timeout);
   ptr = or_unpack_int (ptr, &slot_count);
+  OR_GET_INT64 (ptr, &statement);
+  ptr += OR_INT64_SIZE;
 
   if (version != INTERNAL_LOB_DML_CONFIG_VERSION || XASL_ID_IS_NULL (&xasl_id) || dbval_count < 0
       || dbval_data_size < 0 || ((dbval_count == 0) != (dbval_data_size == 0)) || query_timeout < 0 || slot_count <= 0
@@ -239,6 +243,8 @@ internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int
       *error_code = ER_NET_DATASIZE_MISMATCH;
       return NULL;
     }
+
+  privilege_set_statement (thread_p, statement);
 
   /* The slot table and the context constructors below allocate through std containers; a std::bad_alloc
    * must not escape into the C request handler (it would terminate the server). */

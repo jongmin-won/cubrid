@@ -26,7 +26,9 @@
 
 #include "class_object.h" /* SM_CLASS */
 
+#include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 
 /* Invalid cache is identified when the high bit is on. */
@@ -153,6 +155,7 @@ class authenticate_cache
     void init (void);
     void flush (void);
     int update (DB_OBJECT_TYPE obj_type, MOP mop, void *ptr);
+    int check (DB_OBJECT_TYPE obj_type, MOP mop, void *ptr, unsigned int mask);
 
     // setter/getter of cache_index
     int get_cache_index ();
@@ -173,6 +176,8 @@ class authenticate_cache
     void reset_cache_for_user_and_proc_or_pkg (MOP obj);
     void reset_authorization_caches (void);
     void keep_for_next_transaction (void);
+    bool begin_compilation (void);
+    void end_compilation (bool was_compiling);
     unsigned int get_reset_version (void) const
     {
       return reset_version;
@@ -189,9 +194,20 @@ class authenticate_cache
 
     INT64 kept_epoch = 0;	/* the authorization epoch the entries reflect; 0: not kept past the transaction */
     bool check_pending = false;
+    bool is_compiling = false;
+    INT64 compilation_epoch = 0;
+
+    /* what the server answered that this statement did not pass. It ends with the entries that lack the privileges */
+    INT64 not_passed_statement = 0;
+    std::set<std::tuple<MOP, MOP, unsigned int>> not_passed;	/* user, object, privilege bits */
+
+    int is_passed (DB_OBJECT_TYPE obj_type, MOP mop, unsigned int mask, bool *is_passed);
+
+    void discard_entries (INT64 epoch);
 
     void invalidate_entries (void);
     void check_kept (void);
+    int discard_old_entries (void);
 
     // procedure & package cache
     using proc_or_pkg_cache_t = std::unordered_map<MOP, std::vector<unsigned int>*>; // <procedure&package, cache bits>

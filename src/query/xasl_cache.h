@@ -111,6 +111,9 @@ struct xasl_cache_ent
 						 * 2. serials
 						 */
   int n_related_objects;	/* size of the related_objects */
+  int n_privileges;		/* size of privileges */
+  XASL_PRIVILEGE *privileges;	/* the ones the plan was compiled with */
+  INT64 privilege_number;	/* reduction number the privileges were last found to hold at, 0: not judged yet */
   struct timeval time_last_used;	/* when this entry used lastly */
   INT64 ref_count;		/* how many times this entry used */
   INT64 clr_count;		/* how many times related qfile caches are clear */
@@ -177,7 +180,8 @@ extern char *xcache_alloc_block (size_t size);
 extern void xcache_free_block (char *block);
 extern int xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_STREAM * stream,
 			  int n_oid, const OID * class_oids, const int *class_locks,
-			  const int *tcards, XASL_CACHE_ENTRY ** xcache_entry);
+			  const int *tcards, int n_privileges, const XASL_PRIVILEGE * privileges,
+			  XASL_CACHE_ENTRY ** xcache_entry);
 extern void xcache_remove_by_oid (THREAD_ENTRY * thread_p, const OID * oid);
 extern void xcache_remove_by_sha1 (THREAD_ENTRY * thread_p, const char *sha1);
 extern void xcache_drop_all (THREAD_ENTRY * thread_p);

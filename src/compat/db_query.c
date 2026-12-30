@@ -304,6 +304,39 @@ or_pack_query_format (char *buf, const DB_QUERY_TYPE * columns, const int count)
 }
 
 /*
+ * db_is_same_query_format () - whether two compilations describe the same result columns. They are compared as a PREPARE
+ *				stores them, because the domains it stored do not come back as they were.
+ *    return: false also if there is no memory to compare them
+ *    a(in):
+ *    b(in):
+ */
+bool
+db_is_same_query_format (const DB_QUERY_TYPE * a, const DB_QUERY_TYPE * b)
+{
+  int count_a = 0, count_b = 0;
+  const int size = or_packed_query_format_size (a, &count_a);
+  char *buf, *end_a, *end_b;
+  bool is_same;
+
+  if (size != or_packed_query_format_size (b, &count_b) || count_a != count_b)
+    {
+      return false;
+    }
+
+  buf = (char *) malloc (2 * size);
+  if (buf == NULL)
+    {
+      return false;
+    }
+  end_a = or_pack_query_format (buf, a, count_a);
+  end_b = or_pack_query_format (buf + size, b, count_b);
+  is_same = end_a - buf == end_b - (buf + size) && memcmp (buf, buf + size, end_a - buf) == 0;
+  free (buf);
+
+  return is_same;
+}
+
+/*
  * or_unpack_query_format - unpack a query format list
  *    return	      : advanced pointer
  *    buf (in)	      : buffer pointer
@@ -413,12 +446,54 @@ db_init_prepare_info (DB_PREPARE_INFO * info)
   info->oids_included = 0;
   info->is_click_counter = 0;
   info->is_method_on_target = 0;
+  OID_SET_NULL (&info->prepared_by);
   info->into_list = NULL;
   info->into_count = 0;
 
   /* for subquery result-cache */
   info->subquery_num = 0;
   info->subquery_info = NULL;
+}
+
+/*
+ * db_forget_prepared_compilation () - take out of an unpacked prepare info what the compilation of the PREPARE decided
+ *                                     for the execution: the types of the host variables and the subqueries to run first
+ * return	: void
+ * info (in/out): prepare info
+ */
+void
+db_forget_prepared_compilation (DB_PREPARE_INFO * info)
+{
+  for (int i = 0; i < info->host_variables.size - info->auto_param_count; i++)
+    {
+      info->host_var_expected_domains[i] = tp_domain_resolve_default (DB_TYPE_UNKNOWN);
+    }
+  if (info->host_var_format_classes != NULL)
+    {
+      free_and_init (info->host_var_format_classes);
+    }
+  if (info->host_var_derived_from != NULL)
+    {
+      free_and_init (info->host_var_derived_from);
+    }
+  if (info->host_var_derived_pads != NULL)
+    {
+      free_and_init (info->host_var_derived_pads);
+    }
+  info->host_var_derived_count = 0;
+
+  for (int i = 0; i < info->subquery_num; i++)
+    {
+      if (info->subquery_info[i].host_var_index != NULL)
+	{
+	  free_and_init (info->subquery_info[i].host_var_index);
+	}
+    }
+  if (info->subquery_info != NULL)
+    {
+      free_and_init (info->subquery_info);
+    }
+  info->subquery_num = 0;
 }
 
 /*
@@ -480,6 +555,8 @@ db_pack_prepare_info (const DB_PREPARE_INFO * info, char **buffer)
   packed_size += OR_INT_SIZE;
   /* flags */
   packed_size += OR_INT_SIZE;
+  /* the user of the PREPARE */
+  packed_size += OR_OID_SIZE;
   /* into list length */
   packed_size += OR_INT_SIZE;
   /* into list names */
@@ -543,6 +620,8 @@ db_pack_prepare_info (const DB_PREPARE_INFO * info, char **buffer)
       flags |= PREPARE_INFO_METHOD_ON_TARGET;
     }
   ptr = or_pack_int (ptr, flags);
+  /* the user of the PREPARE */
+  ptr = or_pack_oid (ptr, &info->prepared_by);
   /* into list length */
   ptr = or_pack_int (ptr, info->into_count);
   for (i = 0; i < info->into_count; i++)
@@ -637,6 +716,8 @@ db_unpack_prepare_info (DB_PREPARE_INFO * info, char *buffer)
   info->oids_included = (flags & PREPARE_INFO_OIDS_INCLUDED) ? 1 : 0;
   info->is_click_counter = (flags & PREPARE_INFO_CLICK_COUNTER) ? 1 : 0;
   info->is_method_on_target = (flags & PREPARE_INFO_METHOD_ON_TARGET) ? 1 : 0;
+  /* unpack the user of the PREPARE */
+  ptr = or_unpack_oid (ptr, &info->prepared_by);
   /* unpack into list length */
   ptr = or_unpack_int (ptr, &info->into_count);
   if (info->into_count > 0)

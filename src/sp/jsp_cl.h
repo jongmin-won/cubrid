@@ -70,8 +70,11 @@ extern int jsp_call_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * stateme
 extern int jsp_check_return_type_supported (DB_TYPE type);
 extern int jsp_check_out_args_of_call (PARSER_CONTEXT * parser, PT_NODE * node);
 
+extern int jsp_check_call_privilege (PARSER_CONTEXT * parser, PT_NODE * node, MOP * found);
+extern int jsp_get_execute_object (MOP procedure, PT_PRIVILEGE_KIND * kind, MOP * object);
+extern int jsp_note_execute_privilege (PARSER_CONTEXT * parser, MOP procedure);
 extern int jsp_make_pl_signature (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * subquery_as_attr_list,
-				  cubpl::pl_signature & signature);
+				  cubpl::pl_signature & signature, MOP * procedure = NULL);
 extern int jsp_make_pl_args (PARSER_CONTEXT * parser, PT_NODE * node, int num_params, DB_SET * param_set,
 			     cubpl::pl_signature & signature);
 

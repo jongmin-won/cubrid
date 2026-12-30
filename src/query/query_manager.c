@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <assert.h>
+#include <vector>
 
 #include "query_manager.h"
 
@@ -51,6 +52,7 @@
 #include "xasl_unpack_info.hpp"
 #include "dblink_scan.h"
 #include "internal_lob_file.hpp"
+#include "privilege_sr.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1141,6 +1143,8 @@ xqmgr_prepare_query (THREAD_ENTRY * thread_p, COMPILE_CONTEXT * context, xasl_st
   int n_oid_list, *tcard_list_p = NULL;
   int *class_locks = NULL;
   int dbval_cnt;
+  int n_alloc_oids;
+  std::vector < XASL_PRIVILEGE > privileges;
   int error_code = NO_ERROR;
   xasl_cache_rt_check_result recompile_due_to_threshold = XASL_CACHE_RECOMPILE_NOT_NEEDED;
 
@@ -1216,11 +1220,14 @@ xqmgr_prepare_query (THREAD_ENTRY * thread_p, COMPILE_CONTEXT * context, xasl_st
   p = or_unpack_oid (p, &creator_oid);
   p = or_unpack_int (p, &n_oid_list);
 
-  if (n_oid_list > 0)
+  xasl_stream_get_privileges (stream->buffer, privileges);
+  n_alloc_oids = n_oid_list + (int) privileges.size ();
+
+  if (n_alloc_oids > 0)
     {
-      class_oid_list_p = (OID *) db_private_alloc (thread_p, sizeof (OID) * n_oid_list);
-      class_locks = (int *) db_private_alloc (thread_p, sizeof (LOCK) * n_oid_list);
-      tcard_list_p = (int *) db_private_alloc (thread_p, sizeof (int) * n_oid_list);
+      class_oid_list_p = (OID *) db_private_alloc (thread_p, sizeof (OID) * n_alloc_oids);
+      class_locks = (int *) db_private_alloc (thread_p, sizeof (LOCK) * n_alloc_oids);
+      tcard_list_p = (int *) db_private_alloc (thread_p, sizeof (int) * n_alloc_oids);
       if (class_oid_list_p == NULL || class_locks == NULL || tcard_list_p == NULL)
 	{
 	  ASSERT_ERROR_AND_SET (error_code);
@@ -1239,6 +1246,24 @@ xqmgr_prepare_query (THREAD_ENTRY * thread_p, COMPILE_CONTEXT * context, xasl_st
 	{
 	  p = or_unpack_int (p, &tcard_list_p[i]);
 	}
+
+      /* a DDL on a class or a view the privileges name retires the plan too */
+    for (const XASL_PRIVILEGE & privilege:privileges)
+	{
+	  if (privilege.kind != XASL_PRIVILEGE_OBJECT || privilege.auth == DB_AUTH_EXECUTE)
+	    {
+	      continue;
+	    }
+	  for (i = 0; i < n_oid_list && !OID_EQ (&class_oid_list_p[i], &privilege.object); i++)
+	    ;
+	  if (i == n_oid_list)
+	    {
+	      class_oid_list_p[n_oid_list] = privilege.object;
+	      class_locks[n_oid_list] = (int) NULL_LOCK;
+	      tcard_list_p[n_oid_list] = XASL_PRIVILEGE_OID_TCARD;
+	      n_oid_list++;
+	    }
+	}
     }
   else
     {
@@ -1248,7 +1273,8 @@ xqmgr_prepare_query (THREAD_ENTRY * thread_p, COMPILE_CONTEXT * context, xasl_st
     }
 
   error_code =
-    xcache_insert (thread_p, context, stream, n_oid_list, class_oid_list_p, class_locks, tcard_list_p, &cache_entry_p);
+    xcache_insert (thread_p, context, stream, n_oid_list, class_oid_list_p, class_locks, tcard_list_p,
+		   (int) privileges.size (), privileges.data (), &cache_entry_p);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -2306,6 +2332,34 @@ qmgr_keep_bind_values_for_logs (THREAD_ENTRY * thread_p, int count, const DB_VAL
 }
 #endif /* SERVER_MODE */
 
+#if defined (SERVER_MODE)
+/*
+ * qmgr_check_stream_privileges () - check that the users have the privileges a plan run without the XASL cache was
+ *				     compiled with
+ *   return: error code
+ */
+static int
+qmgr_check_stream_privileges (THREAD_ENTRY * thread_p, char *xasl_stream)
+{
+  std::vector < XASL_PRIVILEGE > privileges;
+  bool is_kept;
+  int error_code;
+
+  xasl_stream_get_privileges (xasl_stream, privileges);
+  if (privileges.empty ())
+    {
+      return NO_ERROR;
+    }
+
+  error_code = privilege_check_list (thread_p, (int) privileges.size (), privileges.data (), &is_kept);
+  if (error_code == ER_QPROC_INVALID_XASLNODE)
+    {
+      perfmon_inc_stat (thread_p, PSTAT_PC_NUM_INVALID_XASL_ID);
+    }
+  return error_code;
+}
+#endif /* SERVER_MODE */
+
 /*
  * xqmgr_prepare_and_execute_query () -
  *   return: Query result file identifier, or NULL
@@ -2453,6 +2507,11 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
 	{
 	  goto exit_on_error;
 	}
+    }
+
+  if (qmgr_check_stream_privileges (thread_p, xasl_stream) != NO_ERROR)
+    {
+      goto exit_on_error;
     }
 
   /* allocate a new query entry after the checks: exit_on_error cannot delete one not added yet */
@@ -2839,7 +2898,8 @@ qmgr_is_related_class_modified (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl
 	  class_oid_p = &oid_block_p->oid_array[i];
 	  for (oid_idx = 0; oid_idx < xasl_cache->n_related_objects; oid_idx++)
 	    {
-	      if (OID_EQ (&xasl_cache->related_objects[oid_idx].oid, class_oid_p))
+	      if (xasl_cache->related_objects[oid_idx].tcard != XASL_PRIVILEGE_OID_TCARD
+		  && OID_EQ (&xasl_cache->related_objects[oid_idx].oid, class_oid_p))
 		{
 		  /* Found relation. */
 		  return true;

@@ -1464,6 +1464,25 @@ namespace memoize
   class storage;
 }
 // *INDENT-ON*
+
+/* a privilege a statement was compiled with: user has auth on object */
+typedef enum
+{
+  XASL_PRIVILEGE_OBJECT,	/* class, view, or with DB_AUTH_EXECUTE stored procedure */
+  XASL_PRIVILEGE_SERVER,	/* user owns the DBLink server, is in its owner group or is a DBA */
+  XASL_PRIVILEGE_DBA,		/* user is in the DBA group, no object */
+  XASL_PRIVILEGE_PACKAGE	/* user may execute the stored procedures of the package */
+} XASL_PRIVILEGE_KIND;
+
+typedef struct xasl_privilege XASL_PRIVILEGE;
+struct xasl_privilege
+{
+  OID user;
+  OID object;
+  int kind;			/* XASL_PRIVILEGE_KIND */
+  int auth;			/* DB_AUTH */
+};
+
 struct xasl_node
 {
   XASL_NODE_HEADER header;	/* XASL header */
@@ -1580,6 +1599,8 @@ struct xasl_node
   int n_write_oid_list;		/* size of write_class_oid_list */
   OID *write_class_oid_list;	/* classes the statement writes that class_locks does not mark IX */
   OID *read_class_oid_list;	/* classes the statement reads that class_oid_list misses */
+  int n_privileges;		/* size of privileges */
+  XASL_PRIVILEGE *privileges;	/* the ones the statement was compiled with */
   const char *query_alias;
   int dbval_cnt;		/* number of host variables in this XASL */
   int parallelism;		/* parallelism of the query */
@@ -1652,6 +1673,8 @@ typedef struct pred_expr_with_context PRED_EXPR_WITH_CONTEXT;
  * belong to serials. */
 #define XASL_CLASS_NO_TCARD -1
 #define XASL_SERIAL_OID_TCARD -2
+/* a class or a view the privileges name and the plan does not lock: only its DDL matters */
+#define XASL_PRIVILEGE_OID_TCARD -3
 
 /*
  * xasl_expr_share_spec () - the scan whose data filter the node's projection and aggregate operands may read the
