@@ -22,6 +22,7 @@
 
 #include "privilege_sr.hpp"
 
+#include "db_set.h"
 #include "dbtype.h"
 #include "error_manager.h"
 #include "heap_attrinfo.h"
@@ -29,6 +30,8 @@
 #include "lock_manager.h"
 #include "log_impl.h"
 #include "memory_alloc.h"
+#include "object_primitive.h"
+#include "object_representation.h"
 #include "object_representation_sr.h"
 #include "oid.h"
 #include "query_list.h"
@@ -249,6 +252,88 @@ privilege_read_objects (DB_COLLECTION *set, std::vector<OID> &objects)
 }
 
 /*
+ * privilege_read_disk_grants () - add the entries of a grants set from the disk image a row was read with. Building the
+ *				   set takes most of the time of a check for a user that has thousands of grants
+ *   return: error code
+ *   is_read(out): false if the image is not laid out as a set of tagged elements with an offset table (or_get_set ())
+ */
+static int
+privilege_read_disk_grants (char *disk_set, std::vector<privilege_grant> &grants, bool &is_read)
+{
+  OR_BUF buf;
+  DB_TYPE set_type;
+  char *offset_ptr;
+  int size, has_domain, bound_bits, offset_table, element_tags, offset;
+  int rc = NO_ERROR;
+
+  is_read = false;
+  or_init (&buf, disk_set, 0);
+  rc = or_get_set_header (&buf, &set_type, &size, &has_domain, &bound_bits, &offset_table, &element_tags, NULL);
+  if (rc != NO_ERROR)
+    {
+      return NO_ERROR;
+    }
+  if (size == 0)
+    {
+      /* an empty set has no offset table */
+      is_read = true;
+      return NO_ERROR;
+    }
+  if (!offset_table || !element_tags)
+    {
+      return NO_ERROR;
+    }
+
+  offset_ptr = buf.ptr;
+  or_advance (&buf, OR_VAR_TABLE_SIZE (size));
+  if (has_domain)
+    {
+      or_advance (&buf, or_get_int (&buf, &rc));
+    }
+
+  grants.reserve (grants.size () + size / GRANT_LENGTH);
+  offset = OR_GET_OFFSET (offset_ptr);
+  for (int i = 0; i + GRANT_LENGTH <= size; i += GRANT_LENGTH)
+    {
+      privilege_grant grant = { 0, OID_INITIALIZER, 0 };
+
+      for (int j = 0; j < GRANT_LENGTH; j++)
+	{
+	  DB_VALUE value;
+	  int next_offset, error_code;
+
+	  offset_ptr += BIG_VAR_OFFSET_SIZE;
+	  next_offset = OR_GET_OFFSET (offset_ptr);
+	  error_code = or_get_value (&buf, &value, NULL, next_offset - offset, true);
+	  if (error_code != NO_ERROR)
+	    {
+	      pr_clear_value (&value);
+	      return error_code;
+	    }
+	  offset = next_offset;
+
+	  if (j == GRANT_OBJECT && DB_VALUE_TYPE (&value) == DB_TYPE_OID)
+	    {
+	      grant.object = *db_get_oid (&value);
+	    }
+	  else if (j == GRANT_TYPE)
+	    {
+	      grant.type = db_get_int (&value);
+	    }
+	  else if (j == GRANT_BITS)
+	    {
+	      grant.bits = db_get_int (&value);
+	    }
+	  pr_clear_value (&value);
+	}
+      grants.push_back (grant);
+    }
+
+  is_read = true;
+  return NO_ERROR;
+}
+
+/*
  * privilege_read_grants () - add the entries of a grants set
  *   return: error code
  *   set(in): NULL for none
@@ -257,8 +342,20 @@ static int
 privilege_read_grants (DB_COLLECTION *set, std::vector<privilege_grant> &grants)
 {
   DB_VALUE object, type, bits;
-  int size = set == NULL ? 0 : set_size (set);
+  int size;
 
+  if (set != NULL && set->disk_set != NULL)
+    {
+      bool is_read;
+      int error_code = privilege_read_disk_grants (set->disk_set, grants, is_read);
+
+      if (error_code != NO_ERROR || is_read)
+	{
+	  return error_code;
+	}
+    }
+
+  size = set == NULL ? 0 : set_size (set);
   for (int i = 0; i + GRANT_LENGTH <= size; i += GRANT_LENGTH)
     {
       privilege_grant grant = { 0, OID_INITIALIZER, 0 };
@@ -986,18 +1083,16 @@ privilege_set_statement (THREAD_ENTRY *thread_p, INT64 statement)
   LOG_FIND_CURRENT_TDES (thread_p)->client_statement = statement;
 }
 
-static std::array<int, 5>
-privilege_get_key (const XASL_PRIVILEGE &privilege)
+static INT64
+privilege_get_oid_key (const OID &oid)
 {
-  return { privilege.user.pageid, (privilege.user.volid << 16) | (unsigned short) privilege.user.slotid,
-	   privilege.object.pageid, (privilege.object.volid << 16) | (unsigned short) privilege.object.slotid,
-	   privilege.kind };
+  return ((INT64) oid.pageid << 32) | ((INT64) (unsigned short) oid.volid << 16) | (unsigned short) oid.slotid;
 }
 
-static bool
-privilege_is_key_of (const std::array<int, 5> &key, const OID &object)
+static passed_privileges::key
+privilege_get_key (const XASL_PRIVILEGE &privilege)
 {
-  return key[2] == object.pageid && key[3] == ((object.volid << 16) | (unsigned short) object.slotid);
+  return { privilege_get_oid_key (privilege.user), privilege_get_oid_key (privilege.object), privilege.kind };
 }
 
 /*
@@ -1119,7 +1214,7 @@ privilege_forget_rolled_back (LOG_TDES *tdes, const LOG_LSA *savept_lsa)
       {
 	for (auto it = passed.privileges.begin (); it != passed.privileges.end ();)
 	  {
-	    it = privilege_is_key_of (it->first, entry.m_class_oid) ? passed.privileges.erase (it) : std::next (it);
+	    it = it->first.object == privilege_get_oid_key (entry.m_class_oid) ? passed.privileges.erase (it) : std::next (it);
 	  }
       }
   });

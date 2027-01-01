@@ -553,8 +553,28 @@ struct log_written_serial
 /* what the client statements at one level passed (privilege_is_passed ()) */
 struct passed_privileges
 {
-  /* the bits of DB_AUTH that privilege_check () passed for a user, an object and an XASL_PRIVILEGE_KIND */
-  std::map < std::array < int, 5 >, int >privileges;
+  /* *INDENT-OFF* */
+  struct key
+  {
+    INT64 user;
+    INT64 object;
+    int kind;			/* XASL_PRIVILEGE_KIND */
+
+    bool operator== (const key &other) const
+    {
+      return user == other.user && object == other.object && kind == other.kind;
+    }
+  };
+  struct hash
+  {
+    size_t operator () (const key &k) const
+    {
+      return (size_t) (((UINT64) k.user * 0x9E3779B97F4A7C15ULL) ^ (UINT64) k.object ^ (UINT64) k.kind);
+    }
+  };
+  /* the bits of DB_AUTH that privilege_check () passed */
+  std::unordered_map<key, int, hash> privileges;
+  /* *INDENT-ON* */
   INT64 number = 0;		/* the reduction number they passed with */
   INT64 statement = 0;		/* the client statement that used them last, 0 after the transaction ended */
 };
