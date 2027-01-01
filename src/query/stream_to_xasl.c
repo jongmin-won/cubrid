@@ -302,6 +302,8 @@ stx_map_stream_to_xasl (THREAD_ENTRY * thread_p, xasl_node ** xasl_tree, bool us
   xasl->write_class_oid_list = NULL;
   xasl->n_read_oid_list = 0;
   xasl->read_class_oid_list = NULL;
+  xasl->n_privileges = 0;
+  xasl->privileges = NULL;
   xasl->px_executor = NULL;
   xasl->is_px_job = false;
   xasl->memoize_storage = NULL;

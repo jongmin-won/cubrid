@@ -209,6 +209,12 @@ execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int var_cnt, const
 	}
     }
 
+  ret = query_flush_privileges ();
+  if (ret != NO_ERROR)
+    {
+      return ret;
+    }
+
   query_timeout = tran_get_query_timeout ();
   /* send XASL file id and host variables to the server and get QFILE_LIST_ID */
   *list_idp =
@@ -1044,6 +1050,12 @@ execute_query_with_internal_lob_dml (const XASL_ID * xasl_id, QUERY_ID * query_i
 	}
     }
 
+  error = query_flush_privileges ();
+  if (error != NO_ERROR)
+    {
+      goto exit;
+    }
+
   result_list = (QFILE_LIST_ID *) malloc (sizeof (QFILE_LIST_ID));
   if (result_list == NULL)
     {
@@ -1290,6 +1302,12 @@ prepare_and_execute_query (char *stream, int stream_size, QUERY_ID * query_id, i
     }
 
   sp_frame_guard frame_guard (has_sp_call, stmt_info);
+
+  ret = query_flush_privileges ();
+  if (ret != NO_ERROR)
+    {
+      return ret;
+    }
 
   query_timeout = tran_get_query_timeout ();
   list_idptr = qmgr_prepare_and_execute_query (stream, stream_size, query_id, var_cnt, varptr, flag, query_timeout);

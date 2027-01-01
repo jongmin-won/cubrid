@@ -3507,6 +3507,14 @@ do_drop_serial (PARSER_CONTEXT * parser, PT_NODE * statement)
   AU_SAVE_AND_DISABLE (save);
   au_disable_flag = true;
 
+  /* read the row again: its owner may have changed */
+  error = locator_flush_instance (serial_object);
+  if (error != NO_ERROR)
+    {
+      goto end;
+    }
+  ws_decache (serial_object);
+
   error = db_get (serial_object, SERIAL_ATTR_CLASS_NAME, &class_name_val);
   if (error < 0)
     {
@@ -4470,17 +4478,6 @@ do_prepare_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * stmt, void *arg, int
     case PT_DIFFERENCE:
       return stmt;
 
-    case PT_CREATE_TRIGGER:
-    case PT_ALTER:
-      goto stop_walk;
-
-    case PT_CREATE_ENTITY:
-      if (stmt->info.create_entity.entity_type != PT_CLASS)
-	{
-	  goto stop_walk;
-	}
-      return stmt;
-
     case PT_SELECT:
       /* 
        * SYSDATE, SERIAL related functions and other queries that should not be cached
@@ -4547,6 +4544,23 @@ static int
 do_check_subquery_cache (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   int err = NO_ERROR;
+
+  switch (statement->node_type)
+    {
+    case PT_SELECT:
+    case PT_UNION:
+    case PT_DIFFERENCE:
+    case PT_INTERSECTION:
+    case PT_INSERT:
+    case PT_UPDATE:
+    case PT_DELETE:
+    case PT_MERGE:
+    case PT_DO:
+      break;
+    default:
+      /* mq_translate () leaves the queries of the others to their execution, and an untranslated one has no plan */
+      return NO_ERROR;
+    }
 
   if (statement->flag.do_not_use_subquery_cache)
     {
@@ -7251,6 +7265,12 @@ check_trigger (DB_TRIGGER_EVENT event, PT_DO_FUNC * do_func, PARSER_CONTEXT * pa
 	}
       else
 	{
+	  result = do_check_unsent_privileges (parser);
+	  if (result != NO_ERROR)
+	    {
+	      goto exit;
+	    }
+
 	  /* the operations performed in 'tr_before', 'do_check_internal_statements' and 'tr_after' should be all
 	   * contained in one transaction */
 	  if (tr_Current_depth <= 1)
@@ -8999,10 +9019,10 @@ static int update_savepoint_number = 0;
 
 static void unlink_list (PT_NODE * list);
 
-static QFILE_LIST_ID *get_select_list_to_update (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * column_names,
-						 PT_NODE * column_values, PT_NODE * with, PT_NODE * where,
-						 PT_NODE * order_by, PT_NODE * orderby_for, PT_NODE * using_index,
-						 PT_NODE * class_specs, PT_NODE * update_stmt);
+static int get_select_list_to_update (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * column_names,
+				      PT_NODE * column_values, PT_NODE * with, PT_NODE * where, PT_NODE * order_by,
+				      PT_NODE * orderby_for, PT_NODE * using_index, PT_NODE * class_specs,
+				      PT_NODE * update_stmt, QFILE_LIST_ID ** list);
 static int update_object_attribute (PARSER_CONTEXT * parser, DB_OTMPL * otemplate, PT_NODE * name,
 				    DB_ATTDESC * attr_desc, DB_VALUE * value);
 static int update_object_tuple (PARSER_CONTEXT * parser, CLIENT_UPDATE_INFO * assigns, int assigns_count,
@@ -9029,6 +9049,7 @@ static int update_real_class (PARSER_CONTEXT * parser, PT_NODE * statement, bool
 static XASL_NODE *statement_to_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_null_attrs);
 static int do_append_bind_variant_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NODE * statement);
 static int do_append_share_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NODE * statement);
+static int do_append_privilege_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp);
 static int is_server_update_allowed (PARSER_CONTEXT * parser, PT_NODE ** non_null_attrs, int *has_uniques,
 				     int *const server_allowed, const PT_NODE * statement);
 static int delete_object_tuple (DB_OBJECT * obj);
@@ -9081,7 +9102,7 @@ do_translate_client_select (PARSER_CONTEXT * parser, PT_NODE * select)
 
 /*
  * get_select_list_to_update -
- *   return: List file if success, otherwise NULL
+ *   return: error code
  *   parser(in): Parser context
  *   from(in): Parse tree of an FROM class
  *   column_values(in): Column list in SELECT clause
@@ -9091,19 +9112,20 @@ do_translate_client_select (PARSER_CONTEXT * parser, PT_NODE * select)
  *   orderby_num(in): converted from ORDER BY with LIMIT
  *   using_index(in): USING INDEX clause
  *   class_specs(in): Another class specs in FROM clause
+ *   list(out): List file, NULL if no row can qualify
  *
  * Note:
  */
-static QFILE_LIST_ID *
+static int
 get_select_list_to_update (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * column_names,
 			   PT_NODE * column_values, PT_NODE * with, PT_NODE * where,
 			   PT_NODE * order_by, PT_NODE * orderby_for, PT_NODE * using_index,
-			   PT_NODE * class_specs, PT_NODE * update_stmt)
+			   PT_NODE * class_specs, PT_NODE * update_stmt, QFILE_LIST_ID ** list)
 {
   PT_NODE *statement = NULL;
-  QFILE_LIST_ID *result = NULL;
   int err = NO_ERROR;
 
+  *list = NULL;
   assert (parser->query_id == NULL_QUERY_ID);
 
   if (from && (from->node_type == PT_SPEC) && from->info.spec.range_var
@@ -9115,7 +9137,7 @@ get_select_list_to_update (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * co
       if (err != NO_ERROR)
 	{
 	  parser_free_tree (parser, statement);
-	  return NULL;
+	  return err;
 	}
 
       /* If we are updating a proxy, the select is not yet fully translated. If we are updating anything else, this is
@@ -9129,23 +9151,29 @@ get_select_list_to_update (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * co
 	  AU_SAVE_AND_ENABLE (au_save);
 
 	  assert (parser->query_id == NULL_QUERY_ID);
-	  if (do_select_for_ins_upd (parser, statement, NULL) < NO_ERROR)
-	    {
-	      /* query failed, an error has already been set */
-	      statement = NULL;
-	    }
+	  err = do_select_for_ins_upd (parser, statement, NULL);
 
 	  AU_RESTORE (au_save);
 	}
     }
 
-  if (statement)
+  if (statement == NULL)
     {
-      result = (QFILE_LIST_ID *) statement->etc;
+      err = ER_GENERIC_ERROR;
+      if (pt_has_error (parser))
+	{
+	  pt_report_to_ersys (parser, PT_SEMANTIC);
+	  err = er_errid ();
+	}
+    }
+  else if (err >= NO_ERROR)
+    {
+      *list = (QFILE_LIST_ID *) statement->etc;
       parser_free_tree (parser, statement);
+      err = NO_ERROR;
     }
 
-  return result;
+  return err;
 }
 
 /*
@@ -10442,6 +10470,7 @@ static int
 update_at_server (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * statement, PT_NODE ** non_null_attrs,
 		  int has_uniques)
 {
+  PT_PRIVILEGE_LIST *privileges;
   int error = NO_ERROR;
   int i;
   XASL_NODE *xasl = NULL;
@@ -10459,7 +10488,9 @@ update_at_server (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * statement, 
   /* mark the beginning of another level of xasl packing */
   pt_enter_packing_buf ();
 
+  privileges = pt_begin_plan_privileges (parser);
   xasl = pt_to_update_xasl (parser, statement, non_null_attrs);
+  pt_end_plan_privileges (parser, privileges, xasl, true);
 
   if (xasl)
     {
@@ -10821,12 +10852,12 @@ update_real_class (PARSER_CONTEXT * parser, PT_NODE * statement, bool savepoint_
 		do_set_lock_timeout_hint (statement->info.update.hint, statement->info.update.waitsecs_hint);
 
 	      /* get the oid's and new values */
-	      oid_list =
+	      error =
 		get_select_list_to_update (parser, statement->info.update.spec, select_names, select_values,
 					   statement->info.update.with, statement->info.update.search_cond,
 					   statement->info.update.order_by, statement->info.update.orderby_for,
 					   statement->info.update.using_index, statement->info.update.class_specs,
-					   statement);
+					   statement, &oid_list);
 
 	      /* restore tree structure */
 	      pt_restore_assignment_links (statement->info.update.assignment, links, -1);
@@ -10843,16 +10874,19 @@ update_real_class (PARSER_CONTEXT * parser, PT_NODE * statement, bool savepoint_
 	      (void) tran_reset_wait_times (old_wait_msecs);
 	    }
 
-	  if (!oid_list)
+	  if (oid_list)
+	    {
+	      cursor_free_self_list_id (oid_list);
+	      pt_end_query (parser, query_id_self);
+	    }
+	  else
 	    {
 	      parser->query_id = query_id_self;
-	      /* an error should be set already, don't lose it */
-	      error = ER_GENERIC_ERROR;
-	      goto exit_on_error;
+	      if (error != NO_ERROR)
+		{
+		  goto exit_on_error;
+		}
 	    }
-
-	  cursor_free_self_list_id (oid_list);
-	  pt_end_query (parser, query_id_self);
 	}
       else
 	{
@@ -11074,6 +11108,7 @@ end:
 int
 do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
+  PT_PRIVILEGE_LIST *privileges;
   int err;
   PT_NODE *flat, *not_nulls, *lhs, *spec = NULL;
   DB_OBJECT *class_obj;
@@ -11247,6 +11282,11 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  parser->flag.print_type_ambiguity = 0;
 	  PT_NODE_PRINT_TO_ALIAS (parser, statement, CUSTOM_PRINT_4_SHA_COMPUTE | PT_PRINT_LOWER);
 	  contextp->sql_hash_text = (char *) statement->alias_print;
+	  err = do_append_privilege_key (parser, contextp);
+	  if (err != NO_ERROR)
+	    {
+	      return err;
+	    }
 	  err = do_append_bind_variant_key (parser, contextp, statement);
 	  if (err != NO_ERROR)
 	    {
@@ -11333,7 +11373,9 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      AU_SAVE_AND_DISABLE (au_save);
 
 	      /* pt_to_update_xasl() will build XASL tree from parse tree */
+	      privileges = pt_begin_plan_privileges (parser);
 	      contextp->xasl = pt_to_update_xasl (parser, statement, &not_nulls);
+	      pt_end_plan_privileges (parser, privileges, contextp->xasl, false);
 	      if (contextp->xasl && (contextp->xasl->header.xasl_flag & HV_PRED_PLAN_UNPEEKED))
 		{
 		  /* freshly compiled with unbound host-variable markers */
@@ -12044,6 +12086,27 @@ do_execute_update (PARSER_CONTEXT * parser, PT_NODE * statement)
        */
       if (statement->info.update.object)
 	{
+	  /* *INDENT-OFF* */
+	  std::vector<const char *> names;
+	  /* *INDENT-ON* */
+
+	  for (PT_NODE * assignment = statement->info.update.assignment; assignment != NULL;
+	       assignment = assignment->next)
+	    {
+	      PT_NODE *lhs = assignment->info.expr.arg1;
+
+	      for (lhs = PT_IS_N_COLUMN_UPDATE_EXPR (lhs) ? lhs->info.expr.arg1 : lhs; lhs != NULL; lhs = lhs->next)
+		{
+		  names.push_back (lhs->info.name.original);
+		}
+	    }
+	  err = query_check_object_privileges (statement->info.update.object,
+					       (DB_AUTH) (DB_AUTH_SELECT | DB_AUTH_UPDATE), (int) names.size (),
+					       names.data ());
+	  if (err != NO_ERROR)
+	    {
+	      break;
+	    }
 	  err = update_object_by_oid (parser, statement, UPDATE_OBJECT);
 	  continue;		/* continue to next UPDATE statement */
 	}
@@ -12681,6 +12744,7 @@ cleanup:
 static int
 build_xasl_for_server_delete (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
+  PT_PRIVILEGE_LIST *privileges;
   int error = NO_ERROR;
   XASL_NODE *xasl = NULL;
   DB_OBJECT *class_obj;
@@ -12698,7 +12762,9 @@ build_xasl_for_server_delete (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* mark the beginning of another level of xasl packing */
   pt_enter_packing_buf ();
 
+  privileges = pt_begin_plan_privileges (parser);
   xasl = pt_to_delete_xasl (parser, statement);
+  pt_end_plan_privileges (parser, privileges, xasl, true);
 
   if (xasl)
     {
@@ -13008,6 +13074,7 @@ end:
 int
 do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * parent)
 {
+  PT_PRIVILEGE_LIST *privileges;
   int err;
   PT_NODE *flat;
   DB_OBJECT *class_obj;
@@ -13154,6 +13221,11 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	  parser->flag.print_type_ambiguity = 0;
 	  PT_NODE_PRINT_TO_ALIAS (parser, statement, CUSTOM_PRINT_4_SHA_COMPUTE | PT_PRINT_LOWER);
 	  contextp->sql_hash_text = (char *) statement->alias_print;
+	  err = do_append_privilege_key (parser, contextp);
+	  if (err != NO_ERROR)
+	    {
+	      return err;
+	    }
 	  err = do_append_bind_variant_key (parser, contextp, statement);
 	  if (err != NO_ERROR)
 	    {
@@ -13230,7 +13302,9 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	      AU_SAVE_AND_DISABLE (au_save);
 
 	      /* pt_to_delete_xasl() will build XASL tree from parse tree */
+	      privileges = pt_begin_plan_privileges (parser);
 	      contextp->xasl = pt_to_delete_xasl (parser, statement);
+	      pt_end_plan_privileges (parser, privileges, contextp->xasl, false);
 	      if (contextp->xasl && (contextp->xasl->header.xasl_flag & HV_PRED_PLAN_UNPEEKED))
 		{
 		  /* freshly compiled with unbound host-variable markers */
@@ -13649,7 +13723,7 @@ do_evaluate (PARSER_CONTEXT * parser, PT_NODE * statement)
   if (pt_has_error (parser))
     {
       pt_report_to_ersys (parser, PT_SEMANTIC);
-      return ER_PT_SEMANTIC;
+      return er_errid ();
     }
 
   statement->etc = (void *) db_value_copy (&expr_value);
@@ -13952,6 +14026,7 @@ do_prepare_internal_lob_insert_values (PARSER_CONTEXT * parser, PT_NODE * statem
 static int
 do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
+  PT_PRIVILEGE_LIST *privileges;
   int error = NO_ERROR;
 
   COMPILE_CONTEXT *contextp;
@@ -13982,6 +14057,11 @@ do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
   parser->flag.print_type_ambiguity = 0;
   PT_NODE_PRINT_TO_ALIAS (parser, statement, CUSTOM_PRINT_4_SHA_COMPUTE | PT_PRINT_LOWER);
   contextp->sql_hash_text = (char *) statement->alias_print;
+  error = do_append_privilege_key (parser, contextp);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
   error =
     SHA1Compute ((unsigned char *) contextp->sql_hash_text, (unsigned) strlen (contextp->sql_hash_text),
 		 &contextp->sha1);
@@ -14020,7 +14100,9 @@ do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
     {
       /* mark the beginning of another level of xasl packing */
       pt_enter_packing_buf ();
+      privileges = pt_begin_plan_privileges (parser);
       contextp->xasl = pt_to_insert_xasl (parser, statement);
+      pt_end_plan_privileges (parser, privileges, contextp->xasl, false);
 
       if (contextp->xasl)
 	{
@@ -14082,7 +14164,7 @@ do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
    * do_execute_update() */
   statement->xasl_id = stream.xasl_id;
 
-  return NO_ERROR;
+  return error;
 }
 
 /*
@@ -14108,6 +14190,7 @@ do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
 static int
 do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
+  PT_PRIVILEGE_LIST *privileges;
   int error = NO_ERROR;
   XASL_NODE *xasl = NULL;
   INT64 count = 0;
@@ -14129,7 +14212,9 @@ do_insert_at_server (PARSER_CONTEXT * parser, PT_NODE * statement)
   /* mark the beginning of another level of xasl packing */
   pt_enter_packing_buf ();
 
+  privileges = pt_begin_plan_privileges (parser);
   xasl = pt_to_insert_xasl (parser, statement);
+  pt_end_plan_privileges (parser, privileges, xasl, true);
 
   if (xasl)
     {
@@ -16945,6 +17030,20 @@ call_method (PARSER_CONTEXT * parser, PT_NODE * statement)
       return er_errid ();
     }
 
+  if (statement->info.method_call.missing_procedure != NULL)
+    {
+      if (jsp_is_existing_stored_procedure (statement->info.method_call.missing_procedure))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+	  return ER_QPROC_INVALID_XASLNODE;
+	}
+      if (er_errid () != NO_ERROR)
+	{
+	  /* the lookup failed */
+	  return er_errid ();
+	}
+    }
+
   /*
    * Determine whether the object is a class or instance.
    */
@@ -17235,6 +17334,7 @@ static int
 do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_upd, bool to_client,
 		    const PT_NODE * write_stmt)
 {
+  PT_PRIVILEGE_LIST *privileges;
   bool write_cascades = false;
   const PT_NODE *write_spec = do_get_select_write_spec (write_stmt, &write_cascades);
   int error;
@@ -17301,7 +17401,9 @@ do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_u
 
   pt_null_etc (statement);
 
+  privileges = pt_begin_plan_privileges (parser);
   xasl = parser_generate_xasl (parser, statement);
+  pt_end_plan_privileges (parser, privileges, xasl, true);
 
   if (xasl && !pt_has_error (parser))
     {
@@ -17337,7 +17439,8 @@ do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_u
 
       if (pt_false_where (parser, statement))
 	{
-	  /* there is no results, this is a compile time false where clause */
+	  /* there is no results, this is a compile time false where clause. No plan carries the privileges */
+	  error = do_check_unsent_privileges (parser);
 	}
       else
 	{
@@ -17522,6 +17625,47 @@ do_append_bind_variant_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp,
 }
 
 /*
+ * do_append_privilege_key () - write the privileges the statement was compiled with after its hash text. Statements
+ *   that print alike but were compiled for other users, or through a view or a table the plan does not show, must not
+ *   use each other's plan.
+ * return : error code
+ */
+static int
+do_append_privilege_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp)
+{
+  const PT_PRIVILEGE *privilege = (parser->privileges != NULL) ? parser->privileges->first : NULL;
+  char *text;
+  char buf[128];
+
+  if (privilege == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  text = pt_append_string (parser, NULL, contextp->sql_hash_text);
+  text = (text != NULL) ? pt_append_string (parser, text, " [privileges") : NULL;
+  for (; privilege != NULL && text != NULL; privilege = privilege->next)
+    {
+      const OID *user = WS_OID (privilege->user);
+      const OID *object = (privilege->object != NULL) ? WS_OID (privilege->object) : &oid_Null_oid;
+
+      snprintf (buf, sizeof (buf), " %d|%d|%d:%d:%d|%d|%d:%d", OID_AS_ARGS (user), (int) privilege->kind,
+		OID_AS_ARGS (object), (int) privilege->auth);
+      text = pt_append_string (parser, text, buf);
+    }
+  text = (text != NULL) ? pt_append_string (parser, text, "]") : NULL;
+  if (text == NULL)
+    {
+      int err;
+
+      ASSERT_ERROR_AND_SET (err);
+      return err;
+    }
+  contextp->sql_hash_text = text;
+  return NO_ERROR;
+}
+
+/*
  * do_append_share_key () - CBRD-27351: write the share groups of a query after its hash text, as the bind-value
  *   variant key is: a query sharing a view result and one that does not may print alike, the views expanded and
  *   their constants turned into host variables, and must not use each other's plan. Each group is written as
@@ -17638,6 +17782,7 @@ do_leaves_plan_to_first_execution (PARSER_CONTEXT * parser, PT_NODE * statement,
 int
 do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
+  PT_PRIVILEGE_LIST *privileges;
   int err = NO_ERROR;
   int au_save;
 
@@ -17695,6 +17840,11 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
   PT_NODE_PRINT_TO_ALIAS (parser, statement, (CUSTOM_PRINT_4_SHA_COMPUTE | PT_PRINT_LOWER));
 
   contextp->sql_hash_text = (char *) statement->alias_print;
+  err = do_append_privilege_key (parser, contextp);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
   err = do_append_bind_variant_key (parser, contextp, statement);
   if (err != NO_ERROR)
     {
@@ -17819,7 +17969,9 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 
       AU_SAVE_AND_DISABLE (au_save);	/* this prevents authorization checking during generating XASL */
       /* parser_generate_xasl() will build XASL tree from parse tree */
+      privileges = pt_begin_plan_privileges (parser);
       contextp->xasl = parser_generate_xasl (parser, statement);
+      pt_end_plan_privileges (parser, privileges, contextp->xasl, false);
       if (contextp->xasl && statement->info.query.oids_included)
 	{
 	  contextp->xasl->header.xasl_flag |= RESULT_CACHE_INHIBITED;
@@ -18199,6 +18351,8 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
    * subquery made larger -- while parser's own compilation has not started its plan text, which may sit in the old
    * buffer */
   parser->histogram_copies = context.histogram_copies;
+  /* an error of the prepare replaced the buffer */
+  parser->error_buffer = context.error_buffer;
   if (parser->context.sql_plan_text == NULL)
     {
       parser->context.sql_plan_buf = context.context.sql_plan_buf;
@@ -18332,6 +18486,10 @@ do_execute_prepared_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt, int num_q
 	  if (err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE)
 	    {
 	      /* set the flag to recompile from it's main query */
+	      if (query_is_refused (err))
+		{
+		  query_discard_privileges ();
+		}
 	      stmt->info.execute.recompile = 1;
 	      er_clearid ();
 	      err = NO_ERROR;
@@ -20118,6 +20276,7 @@ do_scope (PARSER_CONTEXT * parser, PT_NODE * statement)
 int
 do_execute_do (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
+  PT_PRIVILEGE_LIST *privileges;
   int error = NO_ERROR;
   XASL_NODE *xasl = NULL;
   QFILE_LIST_ID *list_id = NULL;
@@ -20150,7 +20309,9 @@ do_execute_do (PARSER_CONTEXT * parser, PT_NODE * statement)
   pt_null_etc (statement);
 
   /* generate statement's XASL */
+  privileges = pt_begin_plan_privileges (parser);
   xasl = parser_generate_do_stmt_xasl (parser, statement);
+  pt_end_plan_privileges (parser, privileges, xasl, true);
 
   if (pt_has_error (parser))
     {
@@ -20439,6 +20600,12 @@ check_merge_trigger (PT_DO_FUNC * do_func, PARSER_CONTEXT * parser, PT_NODE * st
     }
   else
     {
+      result = do_check_unsent_privileges (parser);
+      if (result != NO_ERROR)
+	{
+	  goto exit;
+	}
+
       /* the operations performed in 'tr_before', 'do_check_internal_statements' and 'tr_after' should be all contained
        * in one transaction */
       if (tr_Current_depth <= 1)
@@ -20577,6 +20744,7 @@ do_merge_internal_lob_at_server (PARSER_CONTEXT * parser, PT_NODE * statement, b
 static int
 merge_at_server (PARSER_CONTEXT * parser, PT_NODE * statement, bool * parser_error_reported)
 {
+  PT_PRIVILEGE_LIST *privileges;
   int error = NO_ERROR;
   INT64 count = 0;
   int au_save;
@@ -20601,7 +20769,9 @@ merge_at_server (PARSER_CONTEXT * parser, PT_NODE * statement, bool * parser_err
   save_generating_merge_xasl = parser->flag.is_generating_merge_xasl;
   parser->flag.is_skip_auto_parameterize = 1;
   parser->flag.is_generating_merge_xasl = 1;
+  privileges = pt_begin_plan_privileges (parser);
   xasl = pt_to_merge_xasl (parser, statement, &non_nulls_upd, &non_nulls_ins, NULL);
+  pt_end_plan_privileges (parser, privileges, xasl, true);
   parser->flag.is_skip_auto_parameterize = save_skip_auto_parameterize;
   parser->flag.is_generating_merge_xasl = save_generating_merge_xasl;
   if (xasl != NULL)
@@ -20870,6 +21040,11 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      parser_free_tree (parser, upd_select_stmt);
 	      upd_select_stmt = NULL;
 	      insert_only = true;
+	      err = do_check_unsent_privileges (parser);
+	      if (err != NO_ERROR)
+		{
+		  goto exit;
+		}
 	    }
 	}
     }
@@ -20933,6 +21108,11 @@ do_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    {
 	      parser_free_tree (parser, ins_select_stmt);
 	      ins_select_stmt = NULL;
+	      err = do_check_unsent_privileges (parser);
+	      if (err != NO_ERROR)
+		{
+		  goto exit;
+		}
 	    }
 	}
 
@@ -21160,6 +21340,7 @@ exit:
 int
 do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
+  PT_PRIVILEGE_LIST *privileges;
   int err = NO_ERROR;
   PT_NODE *non_nulls_upd = NULL, *non_nulls_ins = NULL, *lhs, *flat = NULL, *spec;
   int has_unique = 0, has_trigger = 0, has_virt = 0, au_save;
@@ -21412,6 +21593,11 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  contextp->sql_hash_text = pt_append_string (parser, contextp->sql_hash_text, views_text);
 	}
+      err = do_append_privilege_key (parser, contextp);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
       err = SHA1Compute ((unsigned char *) contextp->sql_hash_text, (unsigned) strlen (contextp->sql_hash_text),
 			 &contextp->sha1);
       if (err != NO_ERROR)
@@ -21480,7 +21666,9 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  parser->flag.is_skip_auto_parameterize = 1;
 	  parser->flag.is_generating_merge_xasl = 1;
 	  AU_SAVE_AND_DISABLE (au_save);
+	  privileges = pt_begin_plan_privileges (parser);
 	  contextp->xasl = pt_to_merge_xasl (parser, statement, &non_nulls_upd, &non_nulls_ins, default_expr_attrs);
+	  pt_end_plan_privileges (parser, privileges, contextp->xasl, false);
 	  AU_RESTORE (au_save);
 	  parser->flag.is_skip_auto_parameterize = backup_flag;
 	  parser->flag.is_generating_merge_xasl = backup_merge_flag;
@@ -21691,17 +21879,21 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
       goto exit;
     }
 
-  /* savepoint for statement atomicity */
-  savepoint_name = mq_generate_name (parser, "UmsP", &merge_savepoint_number);
-  if (savepoint_name == NULL)
+  /* savepoint for statement atomicity; the server undoes a MERGE it executes on a local target by itself */
+  if (!(statement->info.merge.flags & PT_MERGE_INFO_SERVER_OP)
+      || statement->info.merge.into->info.spec.remote_server_name != NULL)
     {
-      err = ER_GENERIC_ERROR;
-      goto exit;
-    }
-  err = tran_system_savepoint (savepoint_name);
-  if (err != NO_ERROR)
-    {
-      goto exit;
+      savepoint_name = mq_generate_name (parser, "UmsP", &merge_savepoint_number);
+      if (savepoint_name == NULL)
+	{
+	  err = ER_GENERIC_ERROR;
+	  goto exit;
+	}
+      err = tran_system_savepoint (savepoint_name);
+      if (err != NO_ERROR)
+	{
+	  goto exit;
+	}
     }
 
   spec = statement->info.merge.into;
@@ -21770,16 +21962,14 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 
       if (ws_need_flush ())
 	{
-	  // When a transaction is under auto-commit mode, flush all dirty objects to server.
-	  // Otherwise, flush associated objects.
-
+	  // flush all dirty objects to server, since the statement reads other classes than its target
 	  if (statement->flag.use_auto_commit)
 	    {
 	      err = tran_flush_to_commit ();
 	    }
 	  else
 	    {
-	      err = sm_flush_objects (class_obj);
+	      err = locator_all_flush ();
 	    }
 
 	  if (err != NO_ERROR)
@@ -21926,6 +22116,11 @@ do_execute_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    {
 	      parser_free_tree (parser, ins_select_stmt);
 	      ins_select_stmt = NULL;
+	      err = do_check_unsent_privileges (parser);
+	      if (err != NO_ERROR)
+		{
+		  goto exit;
+		}
 	    }
 	}
 
@@ -22380,6 +22575,7 @@ do_alter_synonym_internal (const char *synonym_name, const char *target_name, DB
     }
   obj_tmpl = NULL;
 
+  tran_set_schema_changed ();
   error = locator_flush_instance (instance_obj);
   if (error != NO_ERROR)
     {
@@ -22698,6 +22894,7 @@ do_create_synonym_internal (const char *synonym_name, DB_OBJECT * synonym_owner,
     }
   obj_tmpl = NULL;
 
+  tran_set_schema_changed ();
   error = locator_flush_instance (instance_obj);
   if (error != NO_ERROR)
     {
@@ -22838,6 +23035,7 @@ do_drop_synonym_internal (const char *synonym_name, const int is_public_synonym,
       goto end;
     }
 
+  tran_set_schema_changed ();
   error = locator_flush_instance (instance_obj);
   if (error != NO_ERROR)
     {
@@ -23033,6 +23231,7 @@ do_rename_synonym_internal (const char *old_synonym_name, const char *new_synony
     }
   obj_tmpl = NULL;
 
+  tran_set_schema_changed ();
   error = locator_flush_instance (instance_obj);
   if (error != NO_ERROR)
     {
@@ -25856,6 +26055,7 @@ get_dblink_info_from_dbserver (PARSER_CONTEXT * parser, PT_NODE * server_name, P
     {
       return er_errid ();
     }
+  pt_note_privilege (parser, PT_PRIVILEGE_SERVER, server_object, DB_AUTH_NONE);
 
   AU_SAVE_AND_DISABLE (au_save);	// disable checking authorization
   for (cnt = 0; cnt < 4; cnt++)
@@ -25964,6 +26164,7 @@ get_dblink_owner_name_from_dbserver (PARSER_CONTEXT * parser, PT_NODE * server_n
     {
       return er_errid ();
     }
+  pt_note_privilege (parser, PT_PRIVILEGE_SERVER, server_object, DB_AUTH_NONE);
 
   AU_SAVE_AND_DISABLE (au_save);	// disable checking authorization
 
@@ -26156,6 +26357,56 @@ get_dblink_password_decrypt (const char *passwd_cipher, DB_VALUE * decrypt_val)
     }
 
   return err;
+}
+
+/*
+ * do_get_server_name () - the owner and the name of a DBLink server as server_find_by_name () takes them
+ *   return: NULL if an error occurs
+ */
+const char *
+do_get_server_name (PARSER_CONTEXT * parser, DB_OBJECT * server_object)
+{
+  DB_VALUE owner, owner_name, server_name;
+  const char *name = NULL;
+  int save;
+
+  db_make_null (&owner);
+  db_make_null (&owner_name);
+  db_make_null (&server_name);
+
+  AU_SAVE_AND_DISABLE (save);
+  if (db_get (server_object, SERVER_ATTR_LINK_NAME, &server_name) == NO_ERROR
+      && db_get (server_object, SERVER_ATTR_OWNER, &owner) == NO_ERROR
+      && db_get (db_get_object (&owner), "name", &owner_name) == NO_ERROR)
+    {
+      name = pt_append_string (parser, NULL, db_get_string (&owner_name));
+      name = pt_append_string (parser, name, ".");
+      name = pt_append_string (parser, name, db_get_string (&server_name));
+    }
+  AU_RESTORE (save);
+
+  pr_clear_value (&owner);
+  pr_clear_value (&owner_name);
+  pr_clear_value (&server_name);
+  return name;
+}
+
+/*
+ * server_find_by_name () - server_find () with a name of do_get_server_name ()
+ */
+MOP
+server_find_by_name (const char *name)
+{
+  const char *server_name = strchr (name, '.') + 1;
+  char owner_name[DB_MAX_USER_LENGTH + 1];
+  PT_NODE owner, server;
+
+  snprintf (owner_name, sizeof (owner_name), "%.*s", (int) (server_name - 1 - name), name);
+  parser_init_node (&owner, PT_NAME);
+  parser_init_node (&server, PT_NAME);
+  owner.info.name.original = owner_name;
+  server.info.name.original = server_name;
+  return server_find (&server, &owner);
 }
 
 /*

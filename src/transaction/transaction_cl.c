@@ -48,6 +48,7 @@
 #include "log_comm.h"
 #include "log_lsa.hpp"
 #include "db_query.h"
+#include "query_cl.h"
 #include "boot_cl.h"
 #include "virtual_object.h"
 #include "schema_manager.h"
@@ -340,6 +341,9 @@ tran_commit (bool retain_lock)
       return ER_TM_FAILED_STMT_NOT_UNDONE;
     }
 
+  /* its triggers run inside it */
+  query_statement_number statement (false, true);
+
   /* check deferred trigger activities, these may prevent the transaction from being committed. */
   error_code = tr_check_commit_triggers (TR_TIME_BEFORE);
   if (error_code != NO_ERROR)
@@ -539,7 +543,8 @@ tran_abort (void)
   /* a rollback, requested here or already done by the server, ends any open stream with it */
   stream_from_reset ();
 
-  tran_count_schema_undo ();
+  /* its triggers run inside it */
+  query_statement_number statement (false, true);
 
   /*
    * inform the trigger manager of the event, triggers can't prevent a
@@ -547,6 +552,9 @@ tran_abort (void)
    * aborted ?
    */
   tr_check_rollback_triggers (TR_TIME_BEFORE);
+
+  /* what the triggers read is rolled back too */
+  tran_count_schema_undo ();
 
   /* tell the schema manager to flush any transaction caches */
   sm_transaction_boundary ();
@@ -958,6 +966,7 @@ tran_2pc_prepare (void)
     {
       tm_Tran_commit_triggers_savepoints = tran_count_user_savepoints ();
     }
+  query_statement_number statement (false, true);
   error_code = tr_check_prepare_triggers ();
   if (error_code != NO_ERROR)
     {
@@ -1042,7 +1051,9 @@ tran_2pc_prepare (void)
   if (error_code == NO_ERROR || BOOT_IS_CLIENT_RESTARTED ())
     {
       db_clear_client_query_result (true, true);
-      ws_clear_all_hints (false, false);
+      /* a rollback after the prepare no longer knows what the transaction changed */
+      ws_abort_mops (false);
+      ws_filter_dirty ();
       er_stack_clearall ();
     }
 
@@ -1165,6 +1176,7 @@ tran_2pc_prepare_global_tran (int gtrid)
     {
       tm_Tran_commit_triggers_savepoints = tran_count_user_savepoints ();
     }
+  query_statement_number statement (false, true);
   error_code = tr_check_prepare_triggers ();
   if (error_code != NO_ERROR)
     {
@@ -1254,7 +1266,9 @@ tran_2pc_prepare_global_tran (int gtrid)
   if (error_code == NO_ERROR || BOOT_IS_CLIENT_RESTARTED ())
     {
       db_clear_client_query_result (true, true);
-      ws_clear_all_hints (false, false);
+      /* see tran_2pc_prepare () */
+      ws_abort_mops (false);
+      ws_filter_dirty ();
       er_stack_clearall ();
     }
 

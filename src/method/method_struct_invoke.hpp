@@ -53,6 +53,7 @@ namespace cubmethod
     size_t get_packed_size (cubpacking::packer &serializator, std::size_t start_offset) const override;
 
     uint64_t id;
+    int64_t passed_number = 0;	/* to the PL server: privilege_get_passed_number () */
     int command;
   };
 

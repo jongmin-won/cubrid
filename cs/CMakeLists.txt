@@ -269,6 +269,7 @@ set(QUERY_SOURCES
   ${QUERY_DIR}/execute_statement.c
   ${QUERY_DIR}/expr_compile.c
   ${QUERY_DIR}/numeric_opfunc.c
+  ${QUERY_DIR}/privilege_cl.c
   ${QUERY_DIR}/query_cl.c
   ${QUERY_DIR}/query_dump.c
   ${QUERY_DIR}/regu_var.cpp

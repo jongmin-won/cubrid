@@ -29,6 +29,7 @@
 #include "execute_statement.h" /* do_get_serial_obj_id */
 #include "execute_schema.h"
 #include "jsp_cl.h"
+#include "sp_context_rules.hpp"
 #include "trigger_manager.h"
 #include "transaction_cl.h"
 #include "schema_manager.h" /* sm_downcase_name */
@@ -338,6 +339,13 @@ au_change_trigger_owner (MOP trigger_mop, MOP owner_mop)
       return error;
     }
 
+  /* a running trigger keeps the owner it started with */
+  error = sp_check_statement_allowed (SP_STMT_DDL, PT_ALTER_TRIGGER);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
   AU_SAVE_AND_DISABLE (save);
 
   /*
@@ -419,6 +427,18 @@ au_change_trigger_owner (MOP trigger_mop, MOP owner_mop)
     }
   has_savepoint = true;
 
+  /* a statement that runs the trigger locks the class first and reads the trigger next */
+  trigger = tr_map_trigger (trigger_mop, false);
+  if (trigger != NULL && trigger->class_mop != NULL)
+    {
+      error = sm_change_trigger (trigger->class_mop, trigger->attribute, 0, NULL);
+      if (error != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto end;
+	}
+    }
+
   error = tr_rename_trigger (trigger_mop, trigger_new_name, false, true);
   if (error != NO_ERROR)
     {
@@ -466,6 +486,16 @@ au_change_trigger_owner (MOP trigger_mop, MOP owner_mop)
        * so the current user is the old owner and its cache must be invalidated.
        */
       tr_mark_user_triggers_modified ();
+    }
+  else if (trigger != NULL)
+    {
+      error = sm_change_trigger (trigger->class_mop, trigger->attribute, 0, trigger_mop);
+      if (error != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto end;
+	}
+      tr_change_cached_owner (trigger_mop, owner_mop);
     }
 
 end:

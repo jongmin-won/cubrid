@@ -179,6 +179,13 @@ typedef enum
   DC_MORE_SPECIFIC
 } DOMAIN_COMP;
 
+typedef enum
+{
+  SM_TRIGGER_ADD,
+  SM_TRIGGER_DROP,
+  SM_TRIGGER_CHANGE_OWNER
+} SM_TRIGGER_CHANGE;
+
 /*
  *    Structure used internally during the flattening of a class
  *    hierarchy.  This information could be folded in with the
@@ -271,10 +278,10 @@ static CUB_THREAD_LOCAL unsigned int global_schema_version = 0;
 static int domain_search (MOP dclass_mop, MOP class_mop);
 static int annotate_method_files (MOP classmop, SM_CLASS * class_);
 static int alter_trigger_cache (SM_CLASS * class_, const char *attribute, int class_attribute, DB_OBJECT * trigger,
-				int drop_it);
+				SM_TRIGGER_CHANGE change);
 static int alter_trigger_hierarchy (DB_OBJECT * classop, const char *attribute, int class_attribute,
-				    DB_OBJECT * target_class, DB_OBJECT * trigger, int drop_it);
-static int find_attribute_op (MOP op, const char *name, SM_CLASS ** classp, SM_ATTRIBUTE ** attp);
+				    DB_OBJECT * target_class, DB_OBJECT * trigger, SM_TRIGGER_CHANGE change);
+static int find_attribute_op (MOP op, const char *name, SM_CLASS ** classp, SM_ATTRIBUTE ** attp, DB_AUTH type);
 #if defined (ENABLE_UNUSED_FUNCTION)
 static int lock_query_subclasses (DB_OBJLIST ** subclasses, MOP op, DB_OBJLIST * exceptions, int update);
 #endif
@@ -459,32 +466,25 @@ static void sm_free_resident_classes_virtual_query_cache (void);
 /*
  * sc_set_current_schema()
  *      return: NO_ERROR if successful
- *              ER_FAILED if any problem extracting name from authorization
+ *              ER_FAILED if any problem making the name lower case
  *
  *  user(in) : MOP for authorization (user)
+ *  user_name(in) : its name
  *
  * Note :
  *    This function is temporary kludge to allow initial implementation
  *    of schema names.  It is to be called from just one place: AU_SET_USER.
  *    Entry level SQL specifies that a schema name is equal to the
- *    <authorization user name>, so this function simply extracts the user
- *    name from the input argument, makes it lower case, and uses that name
- *    as the schema name.
+ *    <authorization user name>, so this function simply makes the user name
+ *    lower case, and uses that name as the schema name.
  *
  *
  */
 
 int
-sc_set_current_schema (MOP user)
+sc_set_current_schema (MOP user, const char *user_name)
 {
   int error = ER_FAILED;
-  char *wsp_user_name;
-
-  wsp_user_name = au_get_user_name (user);
-  if (wsp_user_name == NULL)
-    {
-      return error;
-    }
 
   Current_Schema.name[0] = '\0';
   Current_Schema.owner = user;
@@ -492,13 +492,12 @@ sc_set_current_schema (MOP user)
   /* As near as I can tell, this is the most generalized */
   /* case conversion function on our system.  If it's not */
   /* the most general, change this code accordingly.  */
-  if (intl_identifier_lower (wsp_user_name, Current_Schema.name) == 0)
+  if (intl_identifier_lower (user_name, Current_Schema.name) == 0)
     {
       /* intl_identifier_lower always returns 0.  */
       /* However, someday it might return an error.  */
       error = NO_ERROR;
     }
-  ws_free_string (wsp_user_name);
 
   /* If there's any error, it's not obvious what can be done about it here. */
   /* Probably some code needs to be fixed in the caller: AU_SET_USER */
@@ -4843,11 +4842,12 @@ sm_invalidate_trigger_cache (DB_OBJECT * classop)
  *   attribute(in): attribute name
  *   class_attribute(in): non-zero if class attribute name
  *   trigger(in/out): trigger object to drop/add
- *   drop_it(in): non-zero if we're dropping the trigger object
+ *   change(in): what happens to the trigger object
  */
 
 static int
-alter_trigger_cache (SM_CLASS * class_, const char *attribute, int class_attribute, DB_OBJECT * trigger, int drop_it)
+alter_trigger_cache (SM_CLASS * class_, const char *attribute, int class_attribute, DB_OBJECT * trigger,
+		     SM_TRIGGER_CHANGE change)
 {
   int error = NO_ERROR;
   TR_SCHEMA_CACHE **location = NULL;
@@ -4868,9 +4868,9 @@ alter_trigger_cache (SM_CLASS * class_, const char *attribute, int class_attribu
 	}
     }
 
-  if (location != NULL)
+  if (location != NULL && change != SM_TRIGGER_CHANGE_OWNER)
     {
-      if (drop_it)
+      if (change == SM_TRIGGER_DROP)
 	{
 	  if (*location != NULL)
 	    {
@@ -4924,12 +4924,12 @@ alter_trigger_cache (SM_CLASS * class_, const char *attribute, int class_attribu
  *   class_attribute(in): non-zero if class attribute
  *   target_class(in):
  *   trigger(in/out): trigger object (NULL if just locking the hierarchy)
- *   drop_it(in): non-zero if we're going to drop the trigger
+ *   change(in): what happens to the trigger
  */
 
 static int
 alter_trigger_hierarchy (DB_OBJECT * classop, const char *attribute, int class_attribute, DB_OBJECT * target_class,
-			 DB_OBJECT * trigger, int drop_it)
+			 DB_OBJECT * trigger, SM_TRIGGER_CHANGE change)
 {
   int error = NO_ERROR;
   AU_FETCHMODE mode;
@@ -4969,14 +4969,14 @@ alter_trigger_hierarchy (DB_OBJECT * classop, const char *attribute, int class_a
 	  /* dive to the bottom */
 	  for (u = class_->users; u != NULL && !error; u = u->next)
 	    {
-	      error = alter_trigger_hierarchy (u->op, attribute, class_attribute, target_class, trigger, drop_it);
+	      error = alter_trigger_hierarchy (u->op, attribute, class_attribute, target_class, trigger, change);
 	    }
 	}
 
       /* if everything went ok, alter the cache */
       if (!error && trigger != NULL)
 	{
-	  error = alter_trigger_cache (class_, attribute, class_attribute, trigger, drop_it);
+	  error = alter_trigger_cache (class_, attribute, class_attribute, trigger, change);
 	}
     }
   return (error);
@@ -5016,10 +5016,10 @@ sm_add_trigger (DB_OBJECT * classop, const char *attribute, int class_attribute,
   if (error == NO_ERROR)
     {
       /* Make sure all the affected subclasses are accessible. */
-      error = alter_trigger_hierarchy (classop, attribute, class_attribute, classop, NULL, 0);
+      error = alter_trigger_hierarchy (classop, attribute, class_attribute, classop, NULL, SM_TRIGGER_ADD);
       if (error == NO_ERROR)
 	{
-	  error = alter_trigger_hierarchy (classop, attribute, class_attribute, classop, trigger, 0);
+	  error = alter_trigger_hierarchy (classop, attribute, class_attribute, classop, trigger, SM_TRIGGER_ADD);
 	}
     }
 
@@ -5055,11 +5055,34 @@ sm_drop_trigger (DB_OBJECT * classop, const char *attribute, int class_attribute
   else if (error == NO_ERROR)
     {
       /* Make sure all the affected subclasses are accessible. */
-      error = alter_trigger_hierarchy (classop, attribute, class_attribute, classop, NULL, 1);
+      error = alter_trigger_hierarchy (classop, attribute, class_attribute, classop, NULL, SM_TRIGGER_DROP);
       if (error == NO_ERROR)
 	{
-	  error = alter_trigger_hierarchy (classop, attribute, class_attribute, classop, trigger, 1);
+	  error = alter_trigger_hierarchy (classop, attribute, class_attribute, classop, trigger, SM_TRIGGER_DROP);
 	}
+    }
+
+  return error;
+}
+
+/*
+ * sm_change_trigger() - called when the owner of a trigger changes. The class and the subclasses that inherit the
+ *    trigger are marked dirty, so that the others read the trigger again with them.
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   classop(in): class object
+ *   attribute(in): attribute name
+ *   class_attribute(in): non-zero if class attribute
+ *   trigger(in): trigger object that changes, NULL to only lock the classes
+ */
+
+int
+sm_change_trigger (DB_OBJECT * classop, const char *attribute, int class_attribute, DB_OBJECT * trigger)
+{
+  /* Make sure all the affected subclasses are accessible. */
+  int error = alter_trigger_hierarchy (classop, attribute, class_attribute, classop, NULL, SM_TRIGGER_CHANGE_OWNER);
+  if (error == NO_ERROR && trigger != NULL)
+    {
+      error = alter_trigger_hierarchy (classop, attribute, class_attribute, classop, trigger, SM_TRIGGER_CHANGE_OWNER);
     }
 
   return error;
@@ -5726,7 +5749,7 @@ sm_get_synonym_target_name (MOP synonym, char *buf, int buf_size)
  */
 
 static int
-find_attribute_op (MOP op, const char *name, SM_CLASS ** classp, SM_ATTRIBUTE ** attp)
+find_attribute_op (MOP op, const char *name, SM_CLASS ** classp, SM_ATTRIBUTE ** attp, DB_AUTH type)
 {
   int error = NO_ERROR;
   SM_CLASS *class_;
@@ -5739,7 +5762,8 @@ find_attribute_op (MOP op, const char *name, SM_CLASS ** classp, SM_ATTRIBUTE **
     }
   else
     {
-      error = au_fetch_class (op, &class_, AU_FETCH_READ, AU_SELECT);
+      error = (type == AU_NONE ? au_fetch_class_force (op, &class_, AU_FETCH_READ)
+	       : au_fetch_class (op, &class_, AU_FETCH_READ, type));
       if (error == NO_ERROR)
 	{
 	  att = classobj_find_attribute (class_, name, 0);
@@ -5775,7 +5799,7 @@ sm_get_att_domain (MOP op, const char *name, TP_DOMAIN ** domain)
   SM_ATTRIBUTE *att;
   SM_CLASS *class_;
 
-  if ((error = find_attribute_op (op, name, &class_, &att)) == NO_ERROR)
+  if ((error = find_attribute_op (op, name, &class_, &att, AU_SELECT)) == NO_ERROR)
     {
       sm_filter_domain (att->domain, NULL);
       *domain = att->domain;
@@ -5828,7 +5852,7 @@ sm_att_id (MOP classop, const char *name)
   int id;
 
   id = -1;
-  if (find_attribute_op (classop, name, &class_, &att) == NO_ERROR)
+  if (find_attribute_op (classop, name, &class_, &att, AU_SELECT) == NO_ERROR)
     {
       id = att->id;
     }
@@ -5852,7 +5876,7 @@ sm_att_type_id (MOP classop, const char *name)
   DB_TYPE type;
 
   type = DB_TYPE_NULL;
-  if (find_attribute_op (classop, name, &class_, &att) == NO_ERROR)
+  if (find_attribute_op (classop, name, &class_, &att, AU_SELECT) == NO_ERROR)
     {
       type = att->type->id;
     }
@@ -5899,7 +5923,7 @@ sm_att_class (MOP classop, const char *name)
   MOP attclass;
 
   attclass = NULL;
-  if (find_attribute_op (classop, name, &class_, &att) == NO_ERROR)
+  if (find_attribute_op (classop, name, &class_, &att, AU_SELECT) == NO_ERROR)
     {
       sm_filter_domain (att->domain, NULL);
       if (att->domain != NULL && att->domain->type == tp_Type_object)
@@ -6086,7 +6110,7 @@ sm_att_auto_increment (MOP classop, const char *name)
   SM_ATTRIBUTE *att = NULL;
   bool rc = false;
 
-  if (find_attribute_op (classop, name, &class_, &att) == NO_ERROR)
+  if (find_attribute_op (classop, name, &class_, &att, AU_NONE) == NO_ERROR)
     {
       rc = att->flags & SM_ATTFLAG_AUTO_INCREMENT ? true : false;
     }
@@ -6120,7 +6144,7 @@ sm_att_default_value (MOP classop, const char *name, DB_VALUE * value, DB_DEFAUL
       goto error_exit;
     }
 
-  error = find_attribute_op (classop, name, &class_, &att);
+  error = find_attribute_op (classop, name, &class_, &att, AU_SELECT);
   if (error != NO_ERROR)
     {
       goto error_exit;
@@ -6157,7 +6181,7 @@ sm_att_constrained (MOP classop, const char *name, SM_ATTRIBUTE_FLAG cons)
   int rc;
 
   rc = 0;
-  if (find_attribute_op (classop, name, &class_, &att) == NO_ERROR)
+  if (find_attribute_op (classop, name, &class_, &att, AU_NONE) == NO_ERROR)
     {
       if (SM_IS_ATTFLAG_INDEX_FAMILY (cons))
 	{
@@ -6185,7 +6209,7 @@ sm_att_fk_constrained (MOP classop, const char *name)
   SM_CLASS *class_;
   SM_ATTRIBUTE *att = NULL;
 
-  if (find_attribute_op (classop, name, &class_, &att) == NO_ERROR)
+  if (find_attribute_op (classop, name, &class_, &att, AU_SELECT) == NO_ERROR)
     {
       return db_attribute_is_foreign_key (att);
     }
@@ -6258,7 +6282,7 @@ sm_att_unique_constrained (MOP classop, const char *name)
   int rc;
 
   rc = 0;
-  if (find_attribute_op (classop, name, &class_, &att) == NO_ERROR)
+  if (find_attribute_op (classop, name, &class_, &att, AU_NONE) == NO_ERROR)
     {
       rc = classobj_has_unique_constraint (att->constraints);
     }
@@ -6282,7 +6306,7 @@ sm_att_in_unique_filter_constraint_predicate (MOP classop, const char *name)
   SM_CLASS *class_ = NULL;
   SM_ATTRIBUTE *att = NULL;
 
-  if ((find_attribute_op (classop, name, &class_, &att) == NO_ERROR) && class_ != NULL)
+  if ((find_attribute_op (classop, name, &class_, &att, AU_SELECT) == NO_ERROR) && class_ != NULL)
     {
       SM_CLASS_CONSTRAINT *constr = NULL;
       int i;
@@ -6986,6 +7010,12 @@ sm_is_virtual_query_cache_stale (SM_CLASS * cl)
 {
   assert (cl->virtual_query_cache != NULL);
 
+  if (pt_has_error (cl->virtual_query_cache))
+    {
+      /* the owner may have been granted since what the query failed for */
+      return true;
+    }
+
   if (cl->virtual_cache_local_schema_id != sm_local_schema_version ())
     {
       /* Always recache if current client bumped schema version. */
@@ -7089,6 +7119,13 @@ sm_virtual_queries (PARSER_CONTEXT * parser, DB_OBJECT * class_object)
 	       * ER_HEAP_UNKNOWN_OBJECT caused by the inconsistent class cache which should be refetched soon. */
 	      if (error != ER_HEAP_UNKNOWN_OBJECT)
 		{
+		  /* The query of the view is right. The error ends the statement, which may hold the cached tree. */
+		  pt_reset_error (cl->virtual_query_cache);
+		  if (parser != NULL)
+		    {
+		      PT_ERRORc (parser, NULL, er_msg ());
+		    }
+		  er_stack_pop_and_keep_error ();
 		  return NULL;
 		}
 	    }
@@ -7124,6 +7161,12 @@ sm_virtual_queries (PARSER_CONTEXT * parser, DB_OBJECT * class_object)
        * again.  We need to keep the old one and free the new one because the parser assigned originally contains the
        * error message. */
       tmp = mq_virtual_queries (class_object);
+      if (tmp != NULL && !pt_has_error (tmp) && tmp->view_cache->vquery_for_query == NULL && cl->query_spec != NULL)
+	{
+	  /* a failure that is not in the parser, such as a lock timeout, is not kept as the queries of the view */
+	  mq_free_virtual_query_cache (tmp);
+	  tmp = NULL;
+	}
       if (tmp == NULL)
 	{
 	  if (old_cache)

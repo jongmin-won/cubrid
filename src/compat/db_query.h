@@ -170,6 +170,7 @@ extern "C"
     int oids_included;
     int is_click_counter;	/* INCR/DECR (click counter) */
     int is_method_on_target;	/* method call with a target (ON or the first argument) */
+    OID prepared_by;		/* the user of the PREPARE */
     char **into_list;		/* names of the "into" variables */
     int into_count;		/* count of elements from the into array */
 
@@ -213,6 +214,7 @@ extern "C"
   extern int db_query_get_cache_time (DB_QUERY_RESULT * result, CACHE_TIME * cache_time);
 
   extern DB_QUERY_TYPE *db_cp_query_type (DB_QUERY_TYPE * query_type, int copy_only_user);
+  extern bool db_is_same_query_format (const DB_QUERY_TYPE * a, const DB_QUERY_TYPE * b);
 
   extern DB_QUERY_TYPE *db_alloc_query_format (int cnt);
   extern void db_free_query_format (DB_QUERY_TYPE * q);
@@ -250,6 +252,7 @@ extern "C"
   extern void db_final_client_query_result (void);
 #endif
   extern void db_init_prepare_info (DB_PREPARE_INFO * info);
+  extern void db_forget_prepared_compilation (DB_PREPARE_INFO * info);
   extern int db_pack_prepare_info (const DB_PREPARE_INFO * info, char **buffer);
   extern int db_unpack_prepare_info (DB_PREPARE_INFO * info, char *buffer);
 

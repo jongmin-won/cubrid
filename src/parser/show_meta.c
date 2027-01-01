@@ -1121,6 +1121,7 @@ pt_check_access_status (PARSER_CONTEXT * parser, PT_NODE * node)
       PT_ERRORmf (parser, NULL, MSGCAT_SET_ERROR, -(ER_AU_DBA_ONLY), "show access status");
       return node;
     }
+  pt_note_privilege (parser, PT_PRIVILEGE_DBA, NULL, DB_AUTH_NONE);
 
   entity = node->info.query.q.select.from;
   assert (entity != NULL);

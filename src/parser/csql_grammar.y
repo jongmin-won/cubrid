@@ -25341,6 +25341,7 @@ parser_keyword_func (const char *name, PT_NODE * args)
 	expr = parser_make_expression (this_parser, key->op, a1, NULL, NULL);
 	if (key->op == PT_SCHEMA_DEF && a1)
 	  {
+	    this_parser->flag.answers_by_privilege = 1;
 	    if (!PT_IS_VALUE_NODE (a1)
 		|| (a1->type_enum != PT_TYPE_NULL
 		    && !PT_IS_STRING_TYPE(a1->type_enum)))

@@ -109,6 +109,8 @@ typedef struct xasl_stmt_info XASL_STMT_INFO;
 
 int xasl_stream_get_stmt_flags (char *xasl_stream);
 void xasl_stream_get_stmt_info (char *xasl_stream, xasl_stmt_info &stmt_info);
+struct xasl_privilege;
+void xasl_stream_get_privileges (char *xasl_stream, std::vector<xasl_privilege> &privileges);
 int xasl_stmt_info_get_packed_size (const xasl_stmt_info &stmt_info);
 char *xasl_stmt_info_pack (char *ptr, const xasl_stmt_info &stmt_info);
 char *xasl_stmt_info_unpack (char *ptr, xasl_stmt_info &stmt_info);

@@ -82,6 +82,7 @@
 #include "log_volids.hpp"
 #include "log_writer.h"
 #include "partition_sr.h"
+#include "privilege_sr.hpp"
 #include "filter_pred_cache.h"
 #include "heap_file.h"
 #include "heap_oos.hpp"
@@ -5874,6 +5875,7 @@ log_cleanup_modified_class_list (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_L
     {
       // decache heap representations
       tdes->m_modified_classes.decache_heap_repr (savept_lsa != NULL ? *savept_lsa : NULL_LSA);
+      privilege_forget_rolled_back (tdes, savept_lsa);
     }
   tdes->m_modified_classes.map (log_cleanup_modified_class);
 
@@ -5895,6 +5897,7 @@ log_publish_commit (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 {
   logtb_complete_mvcc (thread_p, tdes, true);
   logtb_move_auth_epoch_on_commit (tdes);
+  privilege_move_reduction_number_on_commit (tdes);
 }
 
 /*

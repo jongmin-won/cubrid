@@ -101,11 +101,11 @@ struct trace_json_t;
 				        MSGCAT_SEMANTIC_OUT_OF_MEMORY), \
 					NULL); \
 	(parser)->jmp_env_active = 0; \
-	if ((parser)->au_save) \
-	    AU_RESTORE((parser)->au_save); \
+	AU_RESTORE((parser)->au_save); \
 	return NULL; \
       } \
-        else (parser)->jmp_env_active = 1; \
+      (parser)->au_save = Au_disable ? 1 : 0; \
+      (parser)->jmp_env_active = 1; \
     } while(0)
 
 #define PT_CLEAR_JMP_ENV(parser) \
@@ -1935,6 +1935,7 @@ typedef struct cursor_id PT_CURSOR_ID;
 typedef struct qfile_list_id PT_LIST_ID;
 typedef struct nested_view_version_info NESTED_VIEW_VERSION_INFO;
 typedef struct view_cache_info VIEW_CACHE_INFO;
+typedef struct pt_privilege_list PT_PRIVILEGE_LIST;
 typedef struct view_default_src VIEW_DEFAULT_SRC;
 typedef struct semantic_chk_info SEMANTIC_CHK_INFO;
 typedef struct parser_hint PT_HINT;
@@ -1997,6 +1998,52 @@ struct nested_view_version_info
   NESTED_VIEW_VERSION_INFO *next;
 };
 
+/* a privilege a statement was compiled with: user has auth on object */
+typedef enum
+{
+  PT_PRIVILEGE_OBJECT,		/* class, view or stored procedure */
+  PT_PRIVILEGE_SERVER,		/* user owns the DBLink server, is in its owner group or is a DBA */
+  PT_PRIVILEGE_DBA,		/* user is in the DBA group, no object */
+  PT_PRIVILEGE_PACKAGE		/* user may execute the stored procedures of the package */
+} PT_PRIVILEGE_KIND;
+
+typedef struct pt_privilege PT_PRIVILEGE;
+struct pt_privilege
+{
+  PT_PRIVILEGE *next;
+  DB_OBJECT *user;
+  PT_PRIVILEGE_KIND kind;
+  DB_OBJECT *object;
+  DB_AUTH auth;
+  const char *name;		/* of a class or a view when the statement was compiled, NULL: not recorded yet. Of a
+				 * server only in a statement that the client checks (pt_is_checked_by_client ()) */
+  int chn;			/* of a class or a view when the statement was compiled, NULL_CHN: not recorded yet */
+  int schema_undo_epoch;	/* tran_get_schema_undo_epoch () of chn */
+};
+
+/* a synonym a statement was compiled through */
+typedef struct pt_used_synonym PT_USED_SYNONYM;
+struct pt_used_synonym
+{
+  PT_USED_SYNONYM *next;
+  const char *name;
+  DB_OBJECT *target;
+  int schema_undo_epoch;	/* tran_get_schema_undo_epoch () of target */
+};
+
+/* sorted by user, kind and object */
+struct pt_privilege_list
+{
+  PT_PRIVILEGE_LIST *next;	/* of the ones given back to the parser */
+  PT_PRIVILEGE *first;
+  PT_USED_SYNONYM *synonyms;
+  bool is_collected;		/* false: only the stored procedures and the servers are listed */
+  DB_OBJECT *compiled_by;	/* the user the statement was compiled for */
+  INT64 passed_in;		/* the execution that the list passed in last (query_is_list_passed ()), 0: none */
+  bool has_refused_value;	/* a function gave NULL because the user lacks a privilege, so that a GRANT changes
+				 * the constant */
+};
+
 struct view_default_src
 {
   DB_OBJECT *class_object;	/* NULL if the column selects no attribute as it is */
@@ -2018,10 +2065,13 @@ struct view_cache_info
   int n_default_srcs;
   char **expressions;
   int number_of_attrs;
-  DB_AUTH authorization;	/* authorization of the view owner on every class the view reads */
-  DB_AUTH *column_authorization;	/* authorization for each view column, NULL when the view has no column mapping */
-  DB_AUTH executing_user_authorization;
-  DB_OBJECT *executing_user;
+  DB_AUTH authorization;	/* what the query of the view allows, whoever has which privileges */
+  DB_AUTH *column_authorization;	/* the same for each view column, NULL when the view has no column mapping */
+  PT_PRIVILEGE_LIST *translated_privileges;	/* the ones the translation of the view was compiled with */
+  PT_PRIVILEGE_LIST *owner_privileges;	/* without auth: who needs what a statement asks of the view, on every class
+					 * and view it reads */
+  PT_PRIVILEGE_LIST **column_privileges;	/* as owner_privileges for each view column, NULL when the view has no
+						 * column mapping */
   NESTED_VIEW_VERSION_INFO *nested_views;
   bool has_reuse_oid_table;
   bool compiled_without_auth;
@@ -2846,6 +2896,8 @@ struct pt_method_call_info
   PT_MISC_TYPE auth_id;		/* PT_AUTHID_OWNER, PT_AUTHID_CALLER */
   UINTPTR method_id;		/* unique identifier so when copying we know if two methods are copies of the same
 				 * original method call. */
+  const char *missing_procedure;	/* no procedure of this name, so the first argument became the target. NULL: not so */
+  DB_OBJECT *procedure;		/* found and checked for the generation of a plan about to start, which takes it */
 };
 
 /* Info for METHOD DEFs */
@@ -3764,6 +3816,8 @@ struct pt_execute_info
   int oids_included;		/* OIDs included in select list */
   int is_click_counter;		/* INCR/DECR (click counter) */
   int is_method_on_target;	/* method call with a target (ON or the first argument) */
+  int subquery_count;		/* of the subqueries that the result cache serves, 0 after they ran */
+  struct db_prepare_subquery_info *subqueries;
 };
 
 struct pt_stored_proc_param_info
@@ -4211,6 +4265,7 @@ struct parser_node
   int buffer_pos_start;		/* start position in the parse buffer of the string originating this, -1 if unknown */
   int stmt_start_line;		/* the user line number where the statement starts (top-level statements only) */
   char *sql_user_text;		/* user input sql string */
+  PT_PRIVILEGE_LIST *privileges;	/* of a top-level statement, NULL: not collected */
   int sql_user_text_len;	/* user input sql string length (one statement) */
 
   PT_NODE *next;		/* forward link for NULL terminated list */
@@ -4515,6 +4570,10 @@ struct parser_context
   void *etc;			/* application context */
 
   VIEW_CACHE_INFO *view_cache;	/* parsing cache using in view transformation */
+  PT_PRIVILEGE_LIST *privileges;	/* the list the current compilation adds to, NULL for none */
+  PT_PRIVILEGE_LIST *checked_privileges;	/* what the server passed when the running trigger action started */
+  PT_PRIVILEGE_LIST *free_privilege_lists;	/* given back by pt_free_privilege_list () */
+  PT_PRIVILEGE *free_privileges;	/* the lines of the lists given back */
   struct symbol_info *symbols;	/* a place to keep information used in generating query processing (xasl) procedures. */
   char **lcks_classes;
   int *lcks_need_subclasses;	/* [num_lcks_classes] 1 for a class named with ALL, whose subclasses were locked too */
@@ -4620,6 +4679,7 @@ struct parser_context
     unsigned is_skip_auto_parameterize:1;	/* set to 1 when skip auto parameterize, now only used for merge xasl generation */
     unsigned is_verifying_static_sql_text:1;	/* compile the edited text of a PL/CSQL static SQL without preparing it, so that
 						 * the verification leaves no XASL cache entry (see make_static_sql_text ()) */
+    unsigned answers_by_privilege:1;	/* the text calls SCHEMA_DEF (), whose value the client decides by a privilege */
     unsigned may_defer_plan:1;	/* CBRD-28656: set while db_compile_statement () prepares a statement whose
 				 * execution goes through db_execute_and_keep_statement_local (): the
 				 * prepare may leave the plan to the first execution (plan_deferred) */

@@ -251,6 +251,7 @@ static void pt_check_alter_serial (PARSER_CONTEXT * parser, PT_NODE * node);
 static bool pt_check_one_server_owner (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * owner_name,
 				       const char *statement);
 static void pt_check_server_owners (PARSER_CONTEXT * parser, PT_NODE * node);
+static bool pt_check_schema_owner (PARSER_CONTEXT * parser, PT_NODE * node, DB_OBJECT * owner, const char *statement);
 static void pt_check_update_stats (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *pt_check_single_valued_node (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_check_single_valued_node_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
@@ -1886,6 +1887,10 @@ pt_get_attributes (PARSER_CONTEXT * parser, const DB_OBJECT * c)
     }
 
   attributes = db_get_attributes ((DB_OBJECT *) c);
+  if (attributes != NULL)
+    {
+      pt_note_privilege (parser, PT_PRIVILEGE_OBJECT, (DB_OBJECT *) c, DB_AUTH_SELECT);
+    }
   while (attributes)
     {
       /* create a new attribute node */
@@ -6323,6 +6328,10 @@ pt_check_alter (PARSER_CONTEXT * parser, PT_NODE * alter, bool has_host_var)
 		    }
 		}
 	    }
+	  if (is_meta || !db_att)
+	    {
+	      pt_note_privilege (parser, PT_PRIVILEGE_OBJECT, db, DB_AUTH_SELECT);
+	    }
 	}
 
 #if defined (ENABLE_UNUSED_FUNCTION)	/* to disable TEXT */
@@ -10259,9 +10268,8 @@ pt_check_alter_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
       return;
     }
 
-  if (ws_is_same_object (owner_obj, Au_user) == false && au_is_dba_group_member (Au_user) == false)
+  if (!pt_check_schema_owner (parser, node, owner_obj, "ALTER SYNONYM"))
     {
-      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DBA_OR_OWNER_ONLY, "ALTER SYNONYM");
       return;
     }
 
@@ -10348,9 +10356,8 @@ pt_check_create_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
       return;
     }
 
-  if (ws_is_same_object (owner_obj, Au_user) == false && au_is_dba_group_member (Au_user) == false)
+  if (!pt_check_schema_owner (parser, node, owner_obj, "CREATE SYNONYM"))
     {
-      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DBA_OR_OWNER_ONLY, "CREATE SYNONYM");
       return;
     }
 
@@ -10455,9 +10462,8 @@ pt_check_drop_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
       return;
     }
 
-  if (ws_is_same_object (owner_obj, Au_user) == false && au_is_dba_group_member (Au_user) == false)
+  if (!pt_check_schema_owner (parser, node, owner_obj, "DROP SYNONYM"))
     {
-      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DBA_OR_OWNER_ONLY, "DROP SYNONYM");
       return;
     }
 
@@ -10526,9 +10532,8 @@ pt_check_rename_synonym (PARSER_CONTEXT * parser, PT_NODE * node)
       return;
     }
 
-  if (ws_is_same_object (old_owner_obj, Au_user) == false && au_is_dba_group_member (Au_user) == false)
+  if (!pt_check_schema_owner (parser, node, old_owner_obj, "RENAME SYNONYM"))
     {
-      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DBA_OR_OWNER_ONLY, "RENAME SYNONYM");
       return;
     }
 
@@ -10965,11 +10970,8 @@ pt_check_create_package (PARSER_CONTEXT * parser, PT_NODE * node)
       return;
     }
 
-  if (au_is_dba_group_member (Au_user) == false && ws_is_same_object (owner, Au_user) == false)
-    {
-      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DBA_OR_OWNER_ONLY,
-		  node->info.pkg.for_body ? "CREATE PACKAGE BODY" : "CREATE PACKAGE");
-    }
+  (void) pt_check_schema_owner (parser, node, owner,
+				node->info.pkg.for_body ? "CREATE PACKAGE BODY" : "CREATE PACKAGE");
 }
 
 /*
@@ -11017,10 +11019,8 @@ pt_check_create_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * node)
 	    }
 	  return;
 	}
-      else if (au_is_dba_group_member (Au_user) == false && ws_is_same_object (owner, Au_user) == false)
+      else if (!pt_check_schema_owner (parser, node, owner, "CREATE PROCEDURE/FUNCTION"))
 	{
-	  PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DBA_OR_OWNER_ONLY,
-		      "CREATE PROCEDURE/FUNCTION");
 	  return;
 	}
     }
@@ -11898,6 +11898,121 @@ pt_check_server_owners (PARSER_CONTEXT * parser, PT_NODE * node)
       assert (false);
       break;
     }
+}
+
+/*
+ * pt_check_schema_owner () - whether the current user is the owner a statement names, or a DBA
+ *   return:  false if it raised an error
+ *   parser(in):
+ *   node(in): the statement, for error positioning
+ *   owner(in):
+ *   statement(in): the statement name to name in the error
+ */
+static bool
+pt_check_schema_owner (PARSER_CONTEXT * parser, PT_NODE * node, DB_OBJECT * owner, const char *statement)
+{
+  if (!ws_is_same_object (owner, Au_user) && !au_is_dba_group_member (Au_user))
+    {
+      PT_ERRORmf (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DBA_OR_OWNER_ONLY, statement);
+      return false;
+    }
+  return true;
+}
+
+/*
+ * pt_check_ddl_privileges () - check again, before a DDL statement runs, the owner and the ancestors that only its
+ *				compilation checks
+ *   return:  error code
+ *   parser(in):
+ *   node(in): a compiled statement
+ */
+int
+pt_check_ddl_privileges (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  const char *owner_name = NULL;
+  const char *statement = NULL;
+
+  switch (node->node_type)
+    {
+    case PT_ALTER:
+      if (node->info.alter.code == PT_ADD_SUPCLASS || node->info.alter.code == PT_DROP_SUPCLASS)
+	{
+	  DB_OBJECT *const db = db_find_class (node->info.alter.entity_name->info.name.original);
+
+	  if (db == NULL)
+	    {
+	      return er_errid ();
+	    }
+	  for (PT_NODE * sup = node->info.alter.super.sup_class_list; sup != NULL; sup = sup->next)
+	    {
+	      DB_OBJECT *const super = db_find_class (sup->info.name.original);
+
+	      if (super == NULL || db_is_superclass (super, db) < 0
+		  || (node->info.alter.code == PT_ADD_SUPCLASS && db_is_subclass (super, db) < 0))
+		{
+		  return er_errid ();
+		}
+	    }
+	}
+      return NO_ERROR;
+    case PT_ALTER_SYNONYM:
+      owner_name = PT_NAME_ORIGINAL (PT_SYNONYM_OWNER_NAME (node));
+      statement = "ALTER SYNONYM";
+      break;
+    case PT_CREATE_SYNONYM:
+      owner_name = PT_NAME_ORIGINAL (PT_SYNONYM_OWNER_NAME (node));
+      statement = "CREATE SYNONYM";
+      break;
+    case PT_DROP_SYNONYM:
+      owner_name = PT_NAME_ORIGINAL (PT_SYNONYM_OWNER_NAME (node));
+      statement = "DROP SYNONYM";
+      break;
+    case PT_RENAME_SYNONYM:
+      owner_name = PT_NAME_ORIGINAL (PT_SYNONYM_OLD_OWNER_NAME (node));
+      statement = "RENAME SYNONYM";
+      break;
+    case PT_CREATE_ENTITY:
+      owner_name = pt_get_qualifier_name (parser, node->info.create_entity.entity_name);
+      statement = "CREATE TABLE/VIEW";
+      break;
+    case PT_CREATE_STORED_PROCEDURE:
+      owner_name = pt_get_qualifier_name (parser, node->info.sp.name);
+      statement = "CREATE PROCEDURE/FUNCTION";
+      break;
+    case PT_CREATE_PACKAGE:
+      owner_name = pt_get_qualifier_name (parser, node->info.pkg.name);
+      statement = node->info.pkg.for_body ? "CREATE PACKAGE BODY" : "CREATE PACKAGE";
+      break;
+    case PT_CREATE_SERVER:
+    case PT_ALTER_SERVER:
+    case PT_DROP_SERVER:
+    case PT_RENAME_SERVER:
+      pt_check_server_owners (parser, node);
+      break;
+    default:
+      return NO_ERROR;
+    }
+
+  if (owner_name != NULL)
+    {
+      DB_OBJECT *owner = db_find_user (owner_name);
+
+      if (owner == NULL)
+	{
+	  assert (er_errid () != NO_ERROR);
+	  return er_errid ();
+	}
+      (void) pt_check_schema_owner (parser, node, owner, statement);
+    }
+
+  if (pt_has_error (parser))
+    {
+      pt_report_to_ersys (parser, PT_SEMANTIC);
+      /* the next execution checks again */
+      pt_reset_error (parser);
+      return er_errid ();
+    }
+  return NO_ERROR;
 }
 
 /*

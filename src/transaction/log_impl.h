@@ -63,6 +63,8 @@
 #include "lockfree_circular_queue.hpp"
 #include "writeset_types.hpp"
 
+#include <array>
+#include <map>
 #include <vector>
 #include <unordered_set>
 #include <deque>
@@ -548,6 +550,35 @@ struct log_written_serial
   LOG_LSA last_lsa;		/* after the last one */
 };
 
+/* what the client statements at one level passed (privilege_is_passed ()) */
+struct passed_privileges
+{
+  /* *INDENT-OFF* */
+  struct key
+  {
+    INT64 user;
+    INT64 object;
+    int kind;			/* XASL_PRIVILEGE_KIND */
+
+    bool operator== (const key &other) const
+    {
+      return user == other.user && object == other.object && kind == other.kind;
+    }
+  };
+  struct hash
+  {
+    size_t operator () (const key &k) const
+    {
+      return (size_t) (((UINT64) k.user * 0x9E3779B97F4A7C15ULL) ^ (UINT64) k.object ^ (UINT64) k.kind);
+    }
+  };
+  /* the bits of DB_AUTH that privilege_check () passed */
+  std::unordered_map<key, int, hash> privileges;
+  /* *INDENT-ON* */
+  INT64 number = 0;		/* the reduction number they passed with */
+  INT64 statement = 0;		/* the client statement that used them last, 0 after the transaction ended */
+};
+
 typedef struct log_tdes LOG_TDES;
 struct log_tdes
 {
@@ -674,7 +705,13 @@ struct log_tdes
   bool has_deadlock_priority;
 
   bool auth_modified;		/* its commit moves the authorization epoch (logtb_mark_auth_modified ()) */
-  INT64 snapshot_auth_epoch;	/* read before the snapshot was built: the snapshot sees every change up to it */
+  bool privileges_changed;	/* it wrote a row of a catalog that gives privileges (privilege_is_catalog ()), or changed the
+				 * owner of a class */
+  bool privileges_reduced;	/* its commit moves the reduction number (privilege_sr.hpp) */
+    std::vector < passed_privileges > passed;	/* one for each level of the client statements that run */
+  INT64 passed_number;		/* moves when what passed stops counting (privilege_get_passed_number ()) */
+  int running_procedures;	/* the stored procedures of the transaction that have not ended (cubpl::executor) */
+  INT64 client_statement;	/* the client statement the running request belongs to, 0 for none */
 
   bool block_global_oldest_active_until_commit;
   bool is_user_active;
@@ -1384,7 +1421,8 @@ extern int logtb_is_tran_modification_disabled (THREAD_ENTRY * thread_p);
 extern bool logtb_has_deadlock_priority (int tran_index);
 extern void logtb_mark_auth_modified (THREAD_ENTRY * thread_p, const OID * class_oid);
 extern void logtb_move_auth_epoch_on_commit (LOG_TDES * tdes);
-extern INT64 logtb_get_auth_epoch_of_view (THREAD_ENTRY * thread_p, bool * own_change);
+extern INT64 logtb_get_auth_epoch (void);
+extern INT64 logtb_get_auth_epoch_and_own_change (THREAD_ENTRY * thread_p, bool * own_change);
 /* For Debugging */
 extern void xlogtb_dump_trantable (THREAD_ENTRY * thread_p, FILE * out_fp);
 

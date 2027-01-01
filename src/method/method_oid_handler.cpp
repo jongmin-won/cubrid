@@ -27,10 +27,22 @@
 #include "method_query_util.hpp"
 #include "object_primitive.h"
 #include "oid.h"
+#include "query_cl.h"
 #include "sp_context_rules.hpp"
 
 namespace cubmethod
 {
+  static std::vector<const char *>
+  get_name_pointers (const std::vector<std::string> &names)
+  {
+    std::vector<const char *> pointers;
+    for (const std::string &name : names)
+      {
+	pointers.push_back (name.c_str ());
+      }
+    return pointers;
+  }
+
   oid_handler::~oid_handler ()
   {
     //
@@ -90,6 +102,13 @@ namespace cubmethod
     error = check_object (obj);
     if (error < 0)
       {
+	return info;
+      }
+
+    std::vector<const char *> names = get_name_pointers (attr_names);
+    if (query_check_object_privileges (obj, DB_AUTH_SELECT, (int) names.size (), names.data ()) != NO_ERROR)
+      {
+	m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
 	return info;
       }
 
@@ -207,6 +226,13 @@ namespace cubmethod
 	return ER_FAILED;
       }
 
+    std::vector<const char *> names = get_name_pointers (attr_names);
+    if (query_check_object_privileges (obj, DB_AUTH_UPDATE, (int) names.size (), names.data ()) != NO_ERROR)
+      {
+	m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
+	return ER_FAILED;
+      }
+
     DB_OTMPL *otmpl = dbt_edit_object (obj);
     if (otmpl == NULL)
       {
@@ -270,7 +296,11 @@ namespace cubmethod
 
     if (cmd == OID_DROP)
       {
-	error = db_drop (obj);
+	error = query_check_object_privileges (obj, DB_AUTH_DELETE, 0, NULL);
+	if (error == NO_ERROR)
+	  {
+	    error = db_drop (obj);
+	  }
 	if (error < 0)
 	  {
 	    m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
@@ -386,6 +416,13 @@ namespace cubmethod
     error = NO_ERROR;
 
     const char *name = attr_name.c_str ();
+    DB_AUTH auth = (DB_AUTH) (cmd == COL_GET || cmd == COL_SIZE ? DB_AUTH_SELECT : DB_AUTH_SELECT | DB_AUTH_UPDATE);
+    if (query_check_object_privileges (obj, auth, 1, &name) != NO_ERROR)
+      {
+	m_error_ctx.set_error (db_error_code (), db_error_string (1), __FILE__, __LINE__);
+	return ER_FAILED;
+      }
+
     DB_ATTRIBUTE *attr = db_get_attribute (obj, name);
     if (attr == NULL)
       {

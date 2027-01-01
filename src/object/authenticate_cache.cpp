@@ -23,11 +23,15 @@
 #include "authenticate_cache.hpp"
 
 #include "authenticate.h"
-#include "authenticate_grant.hpp" /* apply_grants */
+#include "authenticate_grant.hpp" /* appropriate_error */
 #include "dbtype_function.h"
+#include "network_interface_cl.h"
+#include "query_cl.h"
 #include "schema_manager.h"
 #include "set_object.h"
 #include "transaction_cl.h" /* tm_Tran_auth_epoch */
+
+#include <algorithm>
 
 au_class_cache::au_class_cache (int depth)
 {
@@ -120,9 +124,8 @@ au_compute_privilege (DB_OBJECT_TYPE obj_type, MOP mop, MOP owner, unsigned int 
 {
   int error = NO_ERROR;
   DB_SET *groups = NULL;
-  int i, save, card;
+  int save;
   DB_VALUE value;
-  MOP group, auth;
   bool is_member = false;
   bool need_pop_er_stack = false;
 
@@ -196,59 +199,9 @@ au_compute_privilege (DB_OBJECT_TYPE obj_type, MOP mop, MOP owner, unsigned int 
       /* we're a member of the owning group */
       *bits = FULL_AUTH;
     }
-  else if (au_get_object (Au_user, "authorization", &auth) != NO_ERROR)
-    {
-      error = ER_AU_ACCESS_ERROR;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 2, "authorization", AU_USER_CLASS_NAME);
-    }
   else
     {
-      /* apply local grants */
-      error = apply_grants (auth, obj_type, mop, bits);
-      if (error != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      /* apply grants from all groups */
-      card = set_cardinality (groups);
-
-      /* there might be errors */
-      error = er_errid ();
-      if (error != NO_ERROR)
-	{
-	  goto end;
-	}
-
-      for (i = 0; i < card; i++)
-	{
-	  /* will have to handle deleted groups here ! */
-	  error = au_set_get_obj (groups, i, &group);
-	  if (error != NO_ERROR)
-	    {
-	      goto end;
-	    }
-
-	  if (ws_is_same_object (group, Au_dba_user))
-	    {
-	      /* someones on the DBA member list, give them power */
-	      *bits = FULL_AUTH;
-	    }
-	  else
-	    {
-	      error = au_get_object (group, "authorization", &auth);
-	      if (error != NO_ERROR)
-		{
-		  goto end;
-		}
-
-	      error = apply_grants (auth, obj_type, mop, bits);
-	      if (error != NO_ERROR)
-		{
-		  goto end;
-		}
-	    }
-	}
+      error = query_get_granted_privileges (obj_type, mop, bits);
     }
 
 end:
@@ -319,6 +272,99 @@ authenticate_cache::update (DB_OBJECT_TYPE obj_type, MOP mop, void *ptr)
       *bits = computed_bits;
     }
 
+  return error;
+}
+
+/*
+ * check () - whether the current user holds every privilege of mask on an object
+ *   return: error code
+ *   ptr(in): as for update ()
+ *   mask(in):
+ *
+ * Note: an entry that lacks a privilege may be older than a grant, so it refuses only when no authorization change has
+ *	 committed since it was computed. An entry that has a privilege may be older than a revoke, which the server
+ *	 decides. The server also knows what the statement that runs passed before a revoke. That is not kept here, as it
+ *	 ends with the statement.
+ */
+int
+authenticate_cache::check (DB_OBJECT_TYPE obj_type, MOP mop, void *ptr, unsigned int mask)
+{
+  auto get_bits = [&] ()
+  {
+    return (obj_type == DB_OBJECT_CLASS) ? get_cache_bits ((SM_CLASS *) ptr) : get_proc_or_pkg_cache_bits (mop);
+  };
+  unsigned int *bits = get_bits ();
+  int error = NO_ERROR;
+
+  if (bits != NULL && (*bits & mask) != mask)
+    {
+      error = discard_old_entries ();
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+      bits = get_bits ();
+      if (bits != NULL && *bits == AU_CACHE_INVALID)
+	{
+	  error = update (obj_type, mop, ptr);
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
+	  bits = get_bits ();
+	}
+    }
+  if (bits == NULL)
+    {
+      assert (false);
+      return er_errid ();
+    }
+
+  if ((*bits & mask) != mask)
+    {
+      const unsigned int refused_bits = *bits;
+      bool passed;
+
+      error = is_passed (obj_type, mop, mask, &passed);
+      if (error != NO_ERROR || passed)
+	{
+	  return error;
+	}
+      error = appropriate_error (refused_bits, mask);
+      if (error != NO_ERROR)
+	{
+	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, error, 0);
+	}
+    }
+  return error;
+}
+
+/*
+ * is_passed () - whether the statement that runs passed privileges that the entry lacks. The server is asked once
+ *   return: error code
+ */
+int
+authenticate_cache::is_passed (DB_OBJECT_TYPE obj_type, MOP mop, unsigned int mask, bool *is_passed)
+{
+  const INT64 statement = query_get_statement ();
+  const auto privilege = std::make_tuple (Au_user, mop, mask);
+
+  if (statement != not_passed_statement)
+    {
+      not_passed.clear ();
+      not_passed_statement = statement;
+    }
+  if (not_passed.count (privilege) > 0)
+    {
+      *is_passed = false;
+      return NO_ERROR;
+    }
+
+  int error = query_is_passed (obj_type, mop, mask, is_passed);
+  if (error == NO_ERROR && !*is_passed)
+    {
+      not_passed.insert (privilege);
+    }
   return error;
 }
 
@@ -756,6 +802,7 @@ authenticate_cache::reset_cache_for_user_and_class (SM_CLASS *sm_class)
   AU_USER_CACHE *u;
   AU_CLASS_CACHE *c;
 
+  not_passed.clear ();
   for (c = class_caches; c != NULL && c->class_ != sm_class; c = c->next);
   if (c != NULL)
     {
@@ -783,6 +830,7 @@ authenticate_cache::reset_cache_for_user_and_proc_or_pkg (MOP obj)
   AU_USER_CACHE *u;
   AU_CLASS_CACHE *c;
 
+  not_passed.clear ();
   for (auto &it : proc_or_pkg_cache)
     {
       if (it.first == obj)
@@ -848,14 +896,120 @@ authenticate_cache::check_kept (void)
     }
   check_pending = false;
 
-  if (kept_epoch != 0 && kept_epoch == tm_Tran_auth_epoch && !tm_Tran_auth_own_change)
+  INT64 epoch = tm_Tran_auth_own_change ? 0 : tm_Tran_auth_epoch;
+  if (kept_epoch != 0 && !tm_Tran_auth_own_change)
     {
-      return;
+      if (epoch == 0 && tran_get_auth_epoch (&epoch) != NO_ERROR)
+	{
+	  /* no lock request has told the epoch of the transaction yet, and the server does not tell it either */
+	  epoch = 0;
+	}
+      if (epoch == kept_epoch)
+	{
+	  return;
+	}
     }
+  discard_entries (epoch);
+}
+
+/*
+ * discard_entries () - discard the entries and the user names. The next ones reflect the given epoch
+ */
+void
+authenticate_cache::discard_entries (INT64 epoch)
+{
   invalidate_entries ();
   /* a user dropped and created again under the same name is another object, so a name may now find another user */
   reset_user_cache ();
-  kept_epoch = tm_Tran_auth_own_change ? 0 : tm_Tran_auth_epoch;
+  kept_epoch = epoch;
+}
+
+/*
+ * begin_compilation () - from here to end_compilation (), the first authorization epoch used stays in use. A
+ *                        compilation inside another uses that of the outer one
+ *   return: whether another compilation was running, for end_compilation ()
+ */
+bool
+authenticate_cache::begin_compilation (void)
+{
+  if (is_compiling)
+    {
+      return true;
+    }
+  if (tm_Tran_auth_epoch != 0)
+    {
+      check_kept ();
+      tm_Tran_auth_epoch = 0;
+    }
+  compilation_epoch = 0;
+  is_compiling = true;
+  return false;
+}
+
+void
+authenticate_cache::end_compilation (bool was_compiling)
+{
+  is_compiling = was_compiling;
+}
+
+static int
+decache_user (MOP mop, void *)
+{
+  if (!WS_ISDIRTY (mop) && !IS_WRITE_EXCLUSIVE_LOCK (ws_get_lock (mop)))
+    {
+      ws_decache (mop);
+    }
+  return WS_MAP_CONTINUE;
+}
+
+/*
+ * au_decache_users () - free the rows of _db_user that the transaction did not change, so that they are read again
+ */
+void
+au_decache_users (void)
+{
+  MOP user_class = ws_find_class (CT_USER_NAME);
+
+  if (user_class != NULL)
+    {
+      (void) ws_map_class (user_class, decache_user, NULL);
+    }
+}
+
+/*
+ * discard_old_entries () - discard the entries if an authorization change has committed since the epoch they reflect
+ *   return: error code
+ */
+int
+authenticate_cache::discard_old_entries (void)
+{
+  INT64 epoch = 0;
+
+  if (is_compiling)
+    {
+      epoch = (compilation_epoch != 0) ? compilation_epoch : tm_Tran_auth_epoch;
+    }
+
+  if (epoch == 0)
+    {
+      int error = tran_get_auth_epoch (&epoch);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
+  if (is_compiling)
+    {
+      compilation_epoch = epoch;
+    }
+  if (epoch == kept_epoch)
+    {
+      return NO_ERROR;
+    }
+
+  discard_entries (epoch);
+  au_decache_users ();
+  return NO_ERROR;
 }
 
 void
@@ -863,6 +1017,8 @@ authenticate_cache::invalidate_entries (void)
 {
   AU_CLASS_CACHE *c;
   int i;
+
+  not_passed.clear ();
 
   // reset class cache
   for (c = class_caches; c != NULL; c = c->next)

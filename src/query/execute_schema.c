@@ -10695,6 +10695,7 @@ execute_create_select_query (PARSER_CONTEXT * parser, const char *const class_na
 {
   PT_NODE *insert_into = NULL;
   PT_NODE *create_select_copy = parser_copy_tree (parser, create_select);
+  PT_PRIVILEGE_LIST *privileges = parser->privileges;
   int error = NO_ERROR;
 
   if (create_select_copy == NULL)
@@ -10713,6 +10714,7 @@ execute_create_select_query (PARSER_CONTEXT * parser, const char *const class_na
     }
   pt_copy_statement_flags (flagged_statement, insert_into);
   create_select_copy = NULL;
+  parser->privileges = pt_copy_privilege_list (parser, privileges);
 
   insert_into = pt_compile (parser, insert_into);
   if (!insert_into || pt_has_error (parser))
@@ -10760,10 +10762,17 @@ execute_create_select_query (PARSER_CONTEXT * parser, const char *const class_na
 
   parser_free_tree (parser, insert_into);
   insert_into = NULL;
+  pt_free_privilege_list (parser, parser->privileges);
+  parser->privileges = privileges;
 
   return error;
 
 error_exit:
+  if (parser->privileges != privileges)
+    {
+      pt_free_privilege_list (parser, parser->privileges);
+      parser->privileges = privileges;
+    }
   if (create_select_copy != NULL)
     {
       parser_free_tree (parser, create_select_copy);

@@ -29,6 +29,7 @@
 #include "method_schema_info.hpp"
 #include "object_primitive.h"
 #include "optimizer.h" /* qo_get_optimization_param, qo_set_optimization_param */
+#include "query_cl.h"
 #include "sp_context_rules.hpp"
 
 /* from jsp_cl.c */
@@ -57,7 +58,8 @@ namespace cubmethod
   }
 
   /*
-   * is_same_column_list () - whether two prepares of a statement give the same result columns
+   * is_same_column_list () - whether two prepares of a statement give the same result columns. A column without a type
+   *                          (a NULL constant) is the same as any
    *   return: true when they are the same
    *   a(in): the columns of one prepare
    *   b(in): the columns of the other
@@ -72,6 +74,10 @@ namespace cubmethod
 
     for (size_t i = 0; i < a.size (); i++)
       {
+	if (db_is_untyped_column_type ((DB_TYPE) a[i].db_type) || db_is_untyped_column_type ((DB_TYPE) b[i].db_type))
+	  {
+	    continue;
+	  }
 	if (a[i].db_type != b[i].db_type || a[i].set_type != b[i].set_type || a[i].scale != b[i].scale
 	    || a[i].prec != b[i].prec || a[i].charset != b[i].charset || a[i].col_name != b[i].col_name
 	    || a[i].attr_name != b[i].attr_name || a[i].class_name != b[i].class_name)
@@ -338,6 +344,7 @@ namespace cubmethod
       {
 	// error handling
 	close_and_free_session ();
+	m_is_prepared = false;
       }
 
     return error;
@@ -771,8 +778,7 @@ namespace cubmethod
     jsp_unset_prepare_call ();
     if (n < 0)
       {
-	m_error_ctx.set_error (n, NULL, __FILE__, __LINE__);
-	return ER_FAILED;
+	return n;
       }
 
     if (result != NULL)
@@ -1101,7 +1107,8 @@ namespace cubmethod
       }
 
     db_init_lexer_lineno ();
-    m_session = db_open_buffer (sql_stmt_copy.c_str());
+    /* an execution may compile the text again after sql_stmt_copy is gone */
+    m_session = db_open_buffer_copy (sql_stmt_copy.c_str());
     if (!m_session)
       {
 	m_error_ctx.set_error (db_error_code(), db_error_string (1), __FILE__, __LINE__);

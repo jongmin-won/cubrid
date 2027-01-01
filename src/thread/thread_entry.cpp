@@ -178,6 +178,9 @@ namespace cubthread
     , work ()
 #endif /* DEBUG */
     , m_qlist_count (0)
+    , refused_object (OID_INITIALIZER)
+    , refused_kind (-1)
+    , refused_auth (0)
     , read_ovfl_pages_count (0) // For Vacuum only.
     , m_loaddb_driver (NULL)
     , m_px_lock_mutex ()

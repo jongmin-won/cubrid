@@ -371,6 +371,11 @@ extern int qmgr_drop_all_query_plans (void);
 extern int qmgr_bind_variant (const BIND_VARIANT_REQUEST * req, BIND_VARIANT_REPLY * reply);
 extern int qmgr_drop_query_plans_by_sha1 (const char *sha1);
 extern int qmgr_drop_query_clones (const char *sha1);
+extern bool qmgr_get_refused_privilege (struct xasl_privilege *privilege);
+extern void qmgr_clear_refused_privilege (void);
+extern int tran_get_auth_epoch (INT64 * epoch);
+extern int qmgr_get_granted_privileges (const OID * user, int type, const OID * object, unsigned int *bits);
+extern int qmgr_check_privileges (int n_privileges, const struct xasl_privilege *privileges, bool * is_kept);
 extern int qmgr_get_xasl_stmt_info (const XASL_ID * xasl_id, struct xasl_stmt_info *stmt_info, bool * found);
 extern void qmgr_dump_query_plans (FILE * outfp);
 extern void qmgr_dump_query_cache (FILE * outfp);
@@ -506,7 +511,7 @@ extern int flashback_get_loginfo (int trid, char *user, OID * classlist, int num
 /* PL/CSQL */
 EXPORT_IMPORT extern int plcsql_compile (const PLCSQL_COMPILE_REQUEST & compile_request,
 					 PLCSQL_COMPILE_RESPONSE & compile_response);
-EXPORT_IMPORT extern int pl_call (const cubpl::pl_signature & sig,
+EXPORT_IMPORT extern int pl_call (const cubpl::pl_signature & sig, const struct xasl_privilege &privilege,
 				  const std::vector < std::reference_wrapper < DB_VALUE >> &args,
 				  std::vector < DB_VALUE > &out_args, DB_VALUE & result);
 

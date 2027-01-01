@@ -514,6 +514,18 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_QM_QUERY_DROP_SHA1_PLANS];
   req_p->processing_function = sqmgr_drop_query_plans_by_sha1;
 
+  req_p = &net_Requests[NET_SERVER_QM_CHECK_PRIVILEGES];
+  req_p->action_attribute = IN_TRANSACTION;
+  req_p->processing_function = sqmgr_check_privileges;
+
+  req_p = &net_Requests[NET_SERVER_QM_GET_GRANTED_PRIVILEGES];
+  req_p->action_attribute = IN_TRANSACTION;
+  req_p->processing_function = sqmgr_get_granted_privileges;
+
+  req_p = &net_Requests[NET_SERVER_TM_GET_AUTH_EPOCH];
+  req_p->action_attribute = IN_TRANSACTION;
+  req_p->processing_function = stran_get_auth_epoch;
+
   req_p = &net_Requests[NET_SERVER_QM_QUERY_GET_STMT_INFO];
   req_p->action_attribute = IN_TRANSACTION;
   req_p->processing_function = sqmgr_get_xasl_stmt_info;
@@ -978,6 +990,7 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 
   conn = thread_p->conn_entry;
   assert (conn != NULL);
+  thread_p->refused_kind = -1;
 
   /* check if the conn is valid */
   if (IS_INVALID_SOCKET (conn->fd) || conn->status != CONN_OPEN)

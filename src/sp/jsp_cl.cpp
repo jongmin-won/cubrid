@@ -57,6 +57,8 @@
 #include "jsp_cl.h"
 #include "system_parameter.h"
 #include "network_interface_cl.h"
+#include "query_cl.h"
+#include "xasl.h"
 #include "unicode_support.h"
 #include "dbtype.h"
 #include "pl_comm.h"
@@ -1284,7 +1286,8 @@ jsp_call_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
   std::vector <std::reference_wrapper <DB_VALUE>> args;
   cubpl::pl_signature sig;
   bool reads_statement_clock = false;
-  error = jsp_make_pl_signature (parser, statement, NULL, sig);
+  MOP procedure = NULL;
+  error = jsp_make_pl_signature (parser, statement, NULL, sig, &procedure);
   if (error == NO_ERROR)
     {
       PT_NODE *default_next_node_list = jsp_get_default_expr_node_list (parser, sig, &reads_statement_clock);
@@ -1313,7 +1316,12 @@ jsp_call_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
       std::vector <DB_VALUE> out_args;
       sp_depth_guard sql_guard (sp_In_sql_depth, statement->info.method_call.call_or_expr == PT_IS_MTHD_EXPR);
 
-      error = pl_call (sig, args, out_args, ret_value);
+      XASL_PRIVILEGE privilege;
+      error = query_make_execute_privilege (procedure, &privilege);
+      if (error == NO_ERROR)
+	{
+	  error = pl_call (sig, privilege, args, out_args, ret_value);
+	}
       if (error == NO_ERROR)
 	{
 	  for (int i = 0, j = 0; i < sig.arg.arg_size; i++)
@@ -6026,15 +6034,85 @@ pt_to_method_arglist (PARSER_CONTEXT *parser, PT_NODE *target, PT_NODE *node_lis
 }
 
 /*
+ * jsp_check_call_privilege () - check that a stored procedure call in a query finds the procedure and may execute it
+ *   return: error code
+ *   parser(in):
+ *   node(in): PT_METHOD_CALL
+ *   found(out): the procedure, unchanged for a method
+ */
+int
+jsp_check_call_privilege (PARSER_CONTEXT *parser, PT_NODE *node, MOP *found)
+{
+  if (PT_IS_METHOD (node))
+    {
+      return NO_ERROR;
+    }
+  MOP procedure = jsp_find_stored_procedure (jsp_pl_call_name (parser, node));
+  int save;
+  bool is_allowed;
+
+  if (procedure == NULL)
+    {
+      return er_errid () != NO_ERROR ? er_errid () : ER_FAILED;
+    }
+  AU_SAVE_AND_DISABLE (save);
+  is_allowed = jsp_check_execute_authorization (procedure) == NO_ERROR;
+  AU_RESTORE (save);
+  if (!is_allowed)
+    {
+      return er_errid () != NO_ERROR ? er_errid () : ER_FAILED;
+    }
+  *found = procedure;
+  return NO_ERROR;
+}
+
+/*
+ * jsp_get_execute_object () - what EXECUTE on a stored procedure is granted on: its package, or the procedure itself
+ *   return: error code
+ *   kind(out):
+ *   object(out):
+ */
+int
+jsp_get_execute_object (MOP procedure, PT_PRIVILEGE_KIND *kind, MOP *object)
+{
+  MOP package = NULL;
+  int error = jsp_get_package_of_member (procedure, &package);
+
+  *kind = package != NULL ? PT_PRIVILEGE_PACKAGE : PT_PRIVILEGE_OBJECT;
+  *object = package != NULL ? package : procedure;
+  return error;
+}
+
+/*
+ * jsp_note_execute_privilege () - add the EXECUTE of a stored procedure to the list of the current compilation
+ *   return: error code
+ */
+int
+jsp_note_execute_privilege (PARSER_CONTEXT *parser, MOP procedure)
+{
+  PT_PRIVILEGE_KIND kind;
+  MOP object;
+  int error = jsp_get_execute_object (procedure, &kind, &object);
+
+  if (error == NO_ERROR)
+    {
+      pt_note_privilege (parser, kind, object, DB_AUTH_EXECUTE);
+    }
+  return error;
+}
+
+/*
  * jsp_make_pl_signature () - converts a parse expression tree list of pl calls to pl_signature struct
  *   return: error_code
  *   parser(in):
  *   node_list(in): should be parse pl nodes
  *   subquery_as_attr_list(in):
  *   sig(out): pl_signature struct
+ *   procedure(out): the stored procedure whose privilege the call request carries, NULL to list the privilege
  */
 int
-jsp_make_pl_signature (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *subquery_as_attr_list, cubpl::pl_signature &sig)
+jsp_make_pl_signature (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *subquery_as_attr_list, cubpl::pl_signature &sig,
+		       MOP *procedure)
 {
   int save = 0;
   int error = NO_ERROR;
@@ -6055,14 +6133,18 @@ jsp_make_pl_signature (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *subquery_
       }
     else
       {
-	mop_p = jsp_find_stored_procedure (name);
+	mop_p = node->info.method_call.procedure;
+	node->info.method_call.procedure = NULL;
+	if (mop_p == NULL)
+	  {
+	    mop_p = jsp_find_stored_procedure (name);
+	  }
 	if (mop_p == NULL)
 	  {
 	    error = er_errid ();
 	    assert (error != NO_ERROR);
 	    goto exit;
 	  }
-
 	AU_SAVE_AND_DISABLE (save);
 	entry.oid = *WS_OID (mop_p);
 
@@ -6077,6 +6159,18 @@ jsp_make_pl_signature (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *subquery_
 		error = ER_FAILED;
 	      }
 	    goto exit;
+	  }
+	if (procedure != NULL)
+	  {
+	    *procedure = mop_p;
+	  }
+	else
+	  {
+	    error = jsp_note_execute_privilege (parser, mop_p);
+	    if (error != NO_ERROR)
+	      {
+		goto exit;
+	      }
 	  }
 
 	for (int i = 0; i < NUM_SP_ATTR; i++)

@@ -79,6 +79,7 @@ enum
   StatementCompiledStage,
   StatementPreparedStage,
   StatementExecutedStage,
+  StatementSpentStage,		/* its execution failed and may have left the tree changed halfway or the parser in error */
 };
 
 static struct timeb base_server_timeb = { 0, 0, 0, 0 };
@@ -120,6 +121,8 @@ static PT_NODE *char_array_to_name_list (PARSER_CONTEXT * parser, char **names, 
 static int do_process_prepare_statement (DB_SESSION * session, PT_NODE * statement);
 static int db_make_deferred_plan (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int db_plan_first_values (PARSER_CONTEXT * parser, PT_NODE * statement);
+static int db_keep_prepared_subqueries (PARSER_CONTEXT * parser, PT_NODE * statement, int count,
+					DB_PREPARE_SUBQUERY_INFO * info);
 static int do_get_prepared_statement_info (DB_SESSION * session, int stmt_idx, int *subquery_num,
 					   DB_PREPARE_SUBQUERY_INFO ** subquery_info);
 static int do_set_user_host_variables (DB_SESSION * session, PT_NODE * using_list);
@@ -158,6 +161,7 @@ static int do_reexecute_prepared_statement_from_kept_tree (DB_SESSION * session,
 							   bool force_replan, bool * signature_miss);
 static DB_SESSION *db_prepared_tree_take (const char *name, const char *text);
 static void db_prepared_tree_put_back (DB_SESSION * kept);
+static void db_prepared_tree_close (DB_SESSION * kept);
 static bool db_prepared_tree_register (DB_SESSION * owner, const char *name, DB_SESSION * subsession);
 static void db_prepared_tree_remove (const char *name);
 static int do_process_deallocate_prepare (DB_SESSION * session, PT_NODE * statement);
@@ -959,7 +963,7 @@ static CUB_THREAD_LOCAL DB_SESSION *db_Kept_trees = NULL;
 
 /*
  * db_prepared_tree_unlink() - detach the subsession kept under a prepared name from the
- *   kept list
+ *   kept list. One compiled for another user is closed.
  * return     : the detached subsession or NULL
  * name (in)  : prepared statement name
  */
@@ -974,6 +978,11 @@ db_prepared_tree_unlink (const char *name)
 	{
 	  *prev = s->next;
 	  s->next = NULL;
+	  if (pt_is_compiled_for_other_user (s->statements[0]))
+	    {
+	      db_prepared_tree_close (s);
+	      return NULL;
+	    }
 	  return s;
 	}
       prev = &s->next;
@@ -1003,7 +1012,8 @@ db_prepared_tree_close (DB_SESSION * kept)
  *
  * Note: the caller owns the returned session until it hands it back with
  *       db_prepared_tree_put_back () or releases it with db_prepared_tree_close ().
- *       CBRD-27583: a tree kept in another server session or for another text is closed: the name was prepared again
+ *       CBRD-27583: a tree kept in another server session or for another text is closed: the name was prepared again.
+ *       So is one whose compilation is of no use any more (db_is_compilation_outdated ()): the text is compiled again
  */
 static DB_SESSION *
 db_prepared_tree_take (const char *name, const char *text)
@@ -1011,7 +1021,7 @@ db_prepared_tree_take (const char *name, const char *text)
   DB_SESSION *s = db_prepared_tree_unlink (name);
 
   if (s != NULL && (s->kept_session_id != db_get_session_id () || s->parser->original_buffer == NULL
-		    || strcmp (s->parser->original_buffer, text) != 0))
+		    || strcmp (s->parser->original_buffer, text) != 0 || db_is_compilation_outdated (s)))
     {
       db_prepared_tree_close (s);
       return NULL;
@@ -1237,6 +1247,7 @@ db_open_local (void)
   session->stmt_cache_record = NULL;
   session->stmt_cache_taken = false;
   session->column_check = DB_COLUMNS_NOT_CHECKED;
+  session->execute_columns_changed = false;
   session->compile_env_version = compile_env_version;
   session->compiled_before_execution = false;
   session->text_values = NULL;
@@ -2034,7 +2045,11 @@ db_compile_statement_local (DB_SESSION * session)
   int statement_id;
   int error;
 
+  /* a refusal belongs to the execution before */
+  qmgr_clear_refused_privilege ();
+  const bool was_compiling = Au_cache.begin_compilation ();
   statement_id = db_compile_statement_local_internal (session);
+  Au_cache.end_compilation (was_compiling);
 
   /* a compile step that takes a failure as optional (the optimizer reading a histogram) may have hidden that the
    * transaction was aborted during the compile, by going on or by failing with another error (the optimizer
@@ -2138,6 +2153,20 @@ db_compile_statement_local_internal (DB_SESSION * session)
   /* forget about any previous parsing errors, if any */
   pt_reset_error (parser);
 
+  /* a SHOW statement has a list since it was parsed */
+  if (statement->privileges == NULL)
+    {
+      statement->privileges = pt_new_privilege_list (parser, true);
+      if (statement->privileges == NULL)
+	{
+	  pt_report_to_ersys (parser, PT_SEMANTIC);
+	  return er_errid ();
+	}
+    }
+  statement->privileges->is_collected = !Au_disable;
+  statement->privileges->compiled_by = Au_user;
+  parser->privileges = statement->privileges;
+
   if (session->dimension > 1
       && (parser->host_var_derived_from != NULL || (stmt_ndx > 0 && session->text_values != NULL)))
     {
@@ -2199,42 +2228,18 @@ db_compile_statement_local_internal (DB_SESSION * session)
       /* we don't actually have the statement which will be executed and we need to get some information about it from
        * the server */
       DB_PREPARE_SUBQUERY_INFO *subquery_info;
-      int i, num_query;
+      int num_query;
       int err = do_get_prepared_statement_info (session, stmt_ndx, &num_query, &subquery_info);
-
-      QUERY_ID query_id;
-      QFILE_LIST_ID *list_id;
 
       if (err != NO_ERROR)
 	{
 	  return err;
 	}
 
-      /* execute subqueries first */
-      if (subquery_info)
+      err = db_keep_prepared_subqueries (parser, statement, num_query, subquery_info);
+      if (err != NO_ERROR)
 	{
-	  int q;
-	  bool held = qmgr_closed_queries_held ();
-
-	  err = do_execute_prepared_subquery (parser, statement, num_query, subquery_info);
-	  /* the EXECUTE that reads them takes them along */
-	  qmgr_hold_closed_queries (held);
-
-	  /* clear subquery's prepare info. */
-	  for (q = 0; q < num_query; q++)
-	    {
-	      if (subquery_info[q].host_var_index)
-		{
-		  free (subquery_info[q].host_var_index);
-		}
-	    }
-
-	  free (subquery_info);
-
-	  if (err != NO_ERROR)
-	    {
-	      return err;
-	    }
+	  return err;
 	}
     }
 
@@ -2404,6 +2409,9 @@ db_compile_statement_local_internal (DB_SESSION * session)
   statement->stmt_start_line = stmt_start_line;
   statement->sql_user_text = sql_user_text;
   statement->sql_user_text_len = sql_user_text_len;
+  do_note_evaluated_privileges (parser, statement, false);
+  statement->privileges = parser->privileges;
+  pt_record_privilege_chn (parser, statement);
   session->statements[stmt_ndx] = statement;
   session->stage[stmt_ndx] = StatementCompiledStage;
 
@@ -2521,6 +2529,17 @@ db_compile_statement (DB_SESSION * session)
   er_clear ();
 
   CHECK_CONNECT_MINUSONE ();
+
+  if (session != NULL && session->statements != NULL && session->stmt_ndx < session->dimension
+      && (session->parser->flag.answers_by_privilege
+	  || pt_is_checked_by_client (session->statements[session->stmt_ndx])))
+    {
+      int error = query_refresh_privileges ();
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+    }
 
   statement_id = db_compile_statement_local (session);
 
@@ -3435,10 +3454,11 @@ db_take_signature_plan (DB_SESSION * session, int count, const DB_VALUE * values
   while (*link != NULL)
     {
       DB_SESSION *plan = *link;
-      if (current_environment && plan->compile_env_version != compile_env_version)
+      if ((current_environment && plan->compile_env_version != compile_env_version)
+	  || db_is_compilation_outdated (plan))
 	{
-	  /* compiled before a statement that may change how it compiles: the signature is compiled again, and the
-	   * version only grows, so no later execution takes this one */
+	  /* compiled before a statement that may change how it compiles, or of no use any more: the signature is
+	   * compiled again, and no later execution takes this one */
 	  *link = plan->next;
 	  plan->next = NULL;
 	  db_close_session_local (plan);
@@ -3475,7 +3495,7 @@ db_keeps_signature_plan (const DB_SESSION * replaced)
 {
   return replaced->parser->host_var_compiled_domains != NULL && !db_has_untyped_host_var (replaced->parser)
     && !replaced->statements[0]->flag.cannot_prepare && !replaced->parser->flag.plan_only_signature
-    && replaced->column_check != DB_COLUMNS_NEW_COMPILE;
+    && replaced->column_check != DB_COLUMNS_NEW_COMPILE && !db_is_compilation_outdated (replaced);
 }
 
 /*
@@ -3491,6 +3511,30 @@ db_compiles_at_execution (DB_SESSION * session, int stmt_ndx)
   return session->dimension == 1 && !session->is_subsession_for_prepared && session->kept_stmt_name == NULL
     && statement != NULL && statement->flag.cannot_prepare && db_is_plan_statement (statement)
     && pt_has_session_variable (session->parser, statement);
+}
+
+/*
+ * db_is_compilation_outdated () - whether the caller that keeps the session compiles its text again before the next
+ *   execution: a GRANT may change a value of a compiled statement, a failed execution left one unusable, a statement
+ *   runs without a plan and a rollback threw away the classes it was compiled with, or a rollback may have undone the
+ *   change of a synonym it was compiled through
+ */
+bool
+db_is_compilation_outdated (const DB_SESSION * session)
+{
+  for (int i = 0; i < session->dimension; i++)
+    {
+      PT_NODE *statement = session->statements[i];
+
+      if (statement != NULL
+	  && ((statement->privileges != NULL && statement->privileges->has_refused_value)
+	      || session->stage[i] == StatementSpentStage || pt_has_undone_synonym (statement)
+	      || (statement->xasl_id == NULL && pt_has_decached_class (session->parser, statement))))
+	{
+	  return true;
+	}
+    }
+  return false;
 }
 
 /*
@@ -3875,7 +3919,14 @@ static int
 db_do_statement_with_savepoint (PARSER_CONTEXT * parser, PT_NODE * statement,
 				int (*do_func) (PARSER_CONTEXT *, PT_NODE *))
 {
+  query_statement_number statement_number (statement->node_type == PT_METHOD_CALL);
   int err;
+
+  err = do_check_statement_privileges (parser, statement);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
 
   if (!sp_statement_needs_savepoint (statement))
     {
@@ -3999,6 +4050,8 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
       return er_errid ();
     }
 
+  session->parser->privileges = session->statements[stmt_ndx]->privileges;
+
   /* if the parser already has something wrong - semantic error */
   if (session->stage[stmt_ndx] < StatementExecutedStage && pt_has_error (session->parser))
     {
@@ -4044,6 +4097,12 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
   /* forget about any previous compilation errors, if any */
   pt_reset_error (parser);
 
+  if (pt_is_compiled_for_other_user (statement))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
+      return ER_QPROC_INVALID_XASLNODE;
+    }
+
   stmt_type = db_get_statement_type (session, stmt_ndx + 1);
   /* before it runs: one that fails after it changed some settings counts too */
   if (db_may_change_compile_environment (stmt_type))
@@ -4084,6 +4143,9 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 	}
     }
 
+  /* the subqueries belong to the statement too */
+  query_statement_number statement_number (statement->node_type == PT_METHOD_CALL);
+
   /* All CTE sub-queries included in the query must be executed first. */
   if (pt_is_allowed_result_cache () && !statement->flag.do_not_use_subquery_cache)
     {
@@ -4105,6 +4167,23 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
   else if (statement->node_type == PT_EXECUTE_PREPARE)
     {
       bool do_recompile = false;
+
+      if (statement->info.execute.subquery_count > 0)
+	{
+	  bool held = qmgr_closed_queries_held ();
+	  int count = statement->info.execute.subquery_count;
+
+	  /* their results are for the first execution. A later one runs them inside its own plan */
+	  statement->info.execute.subquery_count = 0;
+	  err = do_execute_prepared_subquery (parser, statement, count, statement->info.execute.subqueries);
+	  /* the EXECUTE that reads them takes them along */
+	  qmgr_hold_closed_queries (held);
+	  if (err != NO_ERROR)
+	    {
+	      return err;
+	    }
+	}
+
       if (statement->info.execute.stmt_type == CUBRID_STMT_SELECT)
 	{
 	  if (!statement->xasl_id || XASL_ID_IS_NULL (statement->xasl_id) || statement->info.execute.recompile)
@@ -4331,7 +4410,8 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
        * entries of a query that has plan variants (bind_variant.h), and a driver that does not pool statements would
        * report the error. The entry the retry prepares may be removed as well before it runs, hence the loop */
       for (int retries = 0;
-	   retries < MAX_XASL_RETRIES
+	   retries < MAX_XASL_RETRIES && !query_is_refused (err)
+	   && !(statement->node_type == PT_EXECUTE_PREPARE && err == ER_QPROC_INVALID_XASLNODE)
 	   && (((err == ER_QPROC_XASLNODE_RECOMPILE_REQUESTED || err == ER_QPROC_INVALID_XASLNODE
 		 || err == ER_QPROC_RESULT_CACHE_INVALID)
 		&& (session->stage[stmt_ndx] == StatementPreparedStage || session->stmt_cache_taken))
@@ -4340,12 +4420,6 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 	{
 	  /* the result-cache retry forces this one compile only (see below) */
 	  unsigned int save_recompile = statement->flag.recompile;
-
-	  /* The cache entry was deleted before 'execute' */
-	  if (statement->xasl_id)
-	    {
-	      pt_free_statement_xasl_id (statement);
-	    }
 
 	  if (err == ER_QPROC_RESULT_CACHE_INVALID)
 	    {
@@ -4362,6 +4436,14 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 	  cls_status = pt_has_modified_kept_class (parser, statement);
 	  if (err == ER_QPROC_RESULT_CACHE_INVALID || cls_status == DB_CLASS_NOT_MODIFIED)
 	    {
+	      const bool had_plan = statement->xasl_id != NULL;
+
+	      /* The cache entry was deleted before 'execute' */
+	      if (statement->xasl_id)
+		{
+		  pt_free_statement_xasl_id (statement);
+		}
+
 	      /* forget all errors */
 	      er_clear ();
 	      pt_reset_error (parser);
@@ -4387,6 +4469,12 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 	       * later prepare of this statement compile and pass it for the RECOMPILE hint
 	       * (db_bind_variant_mode (), the statement cache) */
 	      statement->flag.recompile = save_recompile;
+	      if (prepare_err == NO_ERROR && had_plan && statement->xasl_id == NULL)
+		{
+		  /* without a plan the statement would run as one that has nothing to do */
+		  prepare_err = ER_QPROC_INVALID_XASLNODE;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, prepare_err, 0);
+		}
 	      if (prepare_err == NO_ERROR)
 		{
 		  if (db_bind_variant_mode (statement))
@@ -4402,8 +4490,13 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 		    {
 		      /* the transaction was aborted during the retry: report the abort, not the error that asked for the
 		       * retry, which CAS answers by having the driver prepare and execute again in the next transaction
-		       * (CBRD-28653). Any other failure keeps that error, as before */
+		       * (CBRD-28653) */
 		      err = prepare_err;
+		    }
+		  else
+		    {
+		      /* the statement has no plan now: the caller compiles its text again */
+		      err = ER_QPROC_INVALID_XASLNODE;
 		    }
 		  break;
 		}
@@ -4421,6 +4514,21 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 	      err = er_errid ();
 	      break;
 	    }
+	}
+
+      if (statement->node_type == PT_EXECUTE_PREPARE && err == ER_QPROC_INVALID_XASLNODE)
+	{
+	  if (query_is_refused (err))
+	    {
+	      query_discard_privileges ();
+	    }
+	  er_clear ();
+	  pt_reset_error (parser);
+	  parser->query_id = NULL_QUERY_ID;
+	  /* the plan is gone, so the next execution compiles the text too */
+	  pt_free_statement_xasl_id (statement);
+	  session->execute_columns_changed = true;
+	  return do_recompile_and_execute_prepared_statement (session, statement, result);
 	}
     }
   else
@@ -4527,6 +4635,11 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 
   /* so now, the statement is executed */
   session->stage[stmt_ndx] = StatementExecutedStage;
+  if (err < 0 && statement->xasl_id == NULL
+      && (statement == session->statements[stmt_ndx] || parser->flag.has_internal_error))
+    {
+      session->stage[stmt_ndx] = StatementSpentStage;
+    }
   session->stmt_cache_taken = false;
 
   /* execution succeeded, maybe. process result of the query */
@@ -4701,7 +4814,16 @@ static int
 db_execute_and_keep_statement_local (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** result)
 {
   bool held = qmgr_closed_queries_held ();
-  int err = db_execute_and_keep_statement_local_internal (session, stmt_ndx, result);
+  int err;
+
+  qmgr_clear_refused_privilege ();
+  err = db_execute_and_keep_statement_local_internal (session, stmt_ndx, result);
+  if (query_is_refused (err))
+    {
+      er_stack_push ();
+      query_discard_privileges ();
+      er_stack_pop ();
+    }
 
   qmgr_hold_closed_queries (held);
   return err;
@@ -5112,6 +5234,8 @@ do_process_prepare_statement (DB_SESSION * session, PT_NODE * statement)
   prepare_info.auto_param_count = prepared_session->parser->auto_param_count;
   /* set recompile */
   prepare_info.recompile = prepared_stmt->flag.recompile;
+  /* set the user it is prepared for, or nobody when only the text is of use */
+  prepare_info.prepared_by = db_is_compilation_outdated (prepared_session) ? oid_Null_oid : *WS_OID (Au_user);
 
   if (prepare_info.stmt_type == CUBRID_STMT_SELECT)
     {
@@ -5203,6 +5327,63 @@ cleanup:
 }
 
 /*
+ * db_keep_prepared_subqueries () - move the subqueries of a prepared statement that the result cache serves to the
+ *				    EXECUTE. They run when it executes, as they are a part of that statement
+ *   return: error code
+ *   info(in): freed here
+ */
+static int
+db_keep_prepared_subqueries (PARSER_CONTEXT * parser, PT_NODE * statement, int count, DB_PREPARE_SUBQUERY_INFO * info)
+{
+  DB_PREPARE_SUBQUERY_INFO *kept = NULL;
+
+  statement->info.execute.subquery_count = 0;
+  if (count <= 0 || info == NULL)
+    {
+      free (info);
+      return NO_ERROR;
+    }
+
+  kept = (DB_PREPARE_SUBQUERY_INFO *) parser_alloc (parser, count * (int) sizeof (DB_PREPARE_SUBQUERY_INFO));
+  for (int i = 0; i < count; i++)
+    {
+      if (kept != NULL)
+	{
+	  kept[i] = info[i];
+	  kept[i].host_var_index = NULL;
+	  if (info[i].host_var_count > 0)
+	    {
+	      int size = info[i].host_var_count * (int) sizeof (int);
+
+	      kept[i].host_var_index = (int *) parser_alloc (parser, size);
+	      if (kept[i].host_var_index == NULL)
+		{
+		  kept = NULL;
+		}
+	      else
+		{
+		  memcpy (kept[i].host_var_index, info[i].host_var_index, size);
+		}
+	    }
+	}
+      if (info[i].host_var_index != NULL)
+	{
+	  free (info[i].host_var_index);
+	}
+    }
+  free (info);
+
+  if (kept == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, count * sizeof (DB_PREPARE_SUBQUERY_INFO));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  statement->info.execute.subqueries = kept;
+  statement->info.execute.subquery_count = count;
+  return NO_ERROR;
+}
+
+/*
  * do_get_prepared_statement_info () - get prepared statement information
  * return : error code or NO_ERROR
  * session (in) : client session context
@@ -5242,6 +5423,14 @@ do_get_prepared_statement_info (DB_SESSION * session, int stmt_idx, int *subquer
   if (err != NO_ERROR)
     {
       goto cleanup;
+    }
+
+  if (!OID_EQ (&prepare_info.prepared_by, WS_OID (Au_user)))
+    {
+      /* the privileges and the names are those of the user that prepared it, so only the text is of use */
+      XASL_ID_SET_NULL (&xasl_id);
+      db_forget_prepared_compilation (&prepare_info);
+      session->execute_columns_changed = true;
     }
 
   *subquery_num = prepare_info.subquery_num;
@@ -6079,6 +6268,49 @@ do_replan_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool
 }
 
 /*
+ * do_take_result_columns () - describe the result of an EXECUTE by the columns of the compilation that gives it. The
+ *			       ones the PREPARE stored may be older than an ALTER TABLE.
+ *   return: error code
+ *   session(in/out): of the EXECUTE
+ *   statement(in/out): the EXECUTE
+ *   compiled(in): the session that compiled the prepared text and executes it
+ */
+static int
+do_take_result_columns (DB_SESSION * session, PT_NODE * statement, DB_SESSION * compiled)
+{
+  int i = 0;
+
+  if (statement->info.execute.stmt_type != CUBRID_STMT_SELECT)
+    {
+      return NO_ERROR;
+    }
+  while (i < session->dimension - 1 && session->statements[i] != statement)
+    {
+      i++;
+    }
+  assert (session->statements[i] == statement);
+
+  if (!db_is_same_query_format (session->type_list[i], compiled->type_list[0]))
+    {
+      DB_QUERY_TYPE *columns = db_cp_query_type (compiled->type_list[0], false);
+
+      if (columns == NULL)
+	{
+	  ASSERT_ERROR ();
+	  return er_errid ();
+	}
+      db_free_query_format (session->type_list[i]);
+      session->type_list[i] = columns;
+      session->execute_columns_changed = true;
+      for (statement->info.execute.column_count = 0; columns != NULL; columns = columns->next)
+	{
+	  statement->info.execute.column_count++;
+	}
+    }
+  return NO_ERROR;
+}
+
+/*
  * do_reexecute_prepared_statement_from_kept_tree () - execute a prepared statement on
  *   its kept compiled subsession: only the USING values are re-bound; parsing, semantic
  *   checks and rewrites are not repeated. The bind-sensitivity check downstream replans
@@ -6182,6 +6414,11 @@ do_reexecute_prepared_statement_from_kept_tree (DB_SESSION * session, DB_SESSION
 
   kept->parser->flag.is_holdable = session->parser->flag.is_holdable;
   kept->parser->flag.is_auto_commit = session->parser->flag.is_auto_commit;
+  err = do_take_result_columns (session, statement, kept);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
 
   return db_execute_and_keep_statement_local (kept, 1, result);
 }
@@ -6202,6 +6439,7 @@ do_recompile_and_execute_prepared_statement (DB_SESSION * session, PT_NODE * sta
   DB_SESSION *new_session = NULL;
   DB_SESSION *first = NULL;
   bool is_bind_candidate = false;
+  bool is_refused = false;
   assert (statement->info.execute.query->node_type == PT_VALUE);
   assert (statement->info.execute.query->type_enum == PT_TYPE_CHAR);
 
@@ -6253,6 +6491,12 @@ compile_text:
     {
       new_session->next = session->next;
       session->next = new_session;
+    }
+
+  if (new_session->statements == NULL || pt_has_error (new_session->parser))
+    {
+      pt_report_to_ersys (new_session->parser, PT_SYNTAX);
+      return er_errid () != NO_ERROR ? er_errid () : ER_FAILED;
     }
 
   if (statement->info.execute.recompile)
@@ -6403,7 +6647,23 @@ compile_text:
   new_session->bind_domains_from = NULL;
   new_session->parser->flag.is_holdable = session->parser->flag.is_holdable;
   new_session->parser->flag.is_auto_commit = session->parser->flag.is_auto_commit;
+  err = do_take_result_columns (session, statement, new_session);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
   err = db_execute_and_keep_statement_local (new_session, 1, result);
+  if (query_is_refused (err))
+    {
+      if (!is_refused)
+	{
+	  is_refused = true;
+	  first = NULL;
+	  er_clear ();
+	  goto compile_text;
+	}
+      return query_set_refused_error (err);
+    }
 
   /* CBRD-27583: a PREPARE that made no plan has the compilation of each bind type signature kept as a driver
    * session keeps it (db_recompile_for_bind_signature), so a later EXECUTE of the signature compiles nothing */
@@ -6412,7 +6672,7 @@ compile_text:
     && !new_session->statements[0]->flag.cannot_prepare;
   /* a plan-only compilation made no XASL */
   if (err >= 0 && (is_bind_candidate || signature_plan) && statement->info.execute.name != NULL
-      && !qo_need_skip_execution ())
+      && !qo_need_skip_execution () && !db_is_compilation_outdated (new_session))
     {
       /* the plan was fixed under this first execution's bind values. Keep the compiled
        * (post-transform) tree so the next EXECUTE of this name reuses that fixed plan
@@ -6633,6 +6893,11 @@ db_execute_statement (DB_SESSION * session, int stmt_ndx, DB_QUERY_RESULT ** res
   db_invalidate_mvcc_snapshot_before_statement ();
 
   err = db_execute_statement_local (session, stmt_ndx, result);
+  if (query_is_refused (err))
+    {
+      pt_reset_error (session->parser);
+      err = query_set_refused_error (err);
+    }
 
   db_set_read_fetch_instance_version (LC_FETCH_MVCC_VERSION);
 

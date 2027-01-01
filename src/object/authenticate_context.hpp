@@ -24,7 +24,7 @@
 #ifndef _AUTHENTICATE_CONTEXT_HPP_
 #define _AUTHENTICATE_CONTEXT_HPP_
 
-#include <stack>
+#include <vector>
 
 #include "porting.h"
 #include "dbtype_def.h"
@@ -140,7 +140,7 @@ class EXPORT_IMPORT authenticate_context
     *
     * This manages the MOP stack to track execution rights of stored procedures.
     */
-    std::stack <MOP> user_stack;
+    std::vector <MOP> user_stack;
 
     /*
      * Au_user_name, Au_user_password
@@ -201,6 +201,7 @@ class EXPORT_IMPORT authenticate_context
     int pop_user ();
 
     // getters
+    MOP get_session_user (void); // the user that logged in, whoever execution rights were pushed for
     MOP get_public_user (void);
     MOP get_dba_user (void);
 

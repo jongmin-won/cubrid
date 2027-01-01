@@ -33,6 +33,7 @@ extern int ux_database_connect (char *db_name, char *db_user, char *db_passwd, c
 extern int ux_database_reconnect (void);
 extern int ux_is_database_connected (void);
 extern void ux_reset_executed (void);
+extern void ux_forget_row_count_for_retry (void);
 extern bool ux_executed_may_write (void);
 extern void ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle);
 extern void ux_stmt_cache_lend_to_routines (void);

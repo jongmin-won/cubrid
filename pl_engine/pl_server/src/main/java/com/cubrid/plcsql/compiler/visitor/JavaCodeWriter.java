@@ -96,8 +96,9 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
     }
 
     // Maps the generated Java class name of each directly-referenced PL/CSQL routine/package to a
-    // slot in authChecked of a DirectCallCache. A call site sets its slot once its runtime
-    // EXECUTE check has passed, so the check is performed only once per activation.
+    // class slot of a DirectCallCache. A call site sets its slot once its runtime EXECUTE check has
+    // passed, so the check is performed once per activation, and again after a commit, a rollback
+    // or a change of privileges by the transaction itself.
     private final Map<String, Integer> authCheckedIndex;
     private final Map<String, Integer> methodIndex;
 
@@ -202,7 +203,7 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
         Integer slot = authCheckedIndex.get(targetClass);
         assert slot != null;
         return new String[] {
-            "if (!" + dccVar + ".authChecked[" + slot + "]) {",
+            "if (!" + dccVar + ".isAuthChecked(" + slot + ")) {",
             // checkExecuteAuthorization() gives the name in the form the server stores it
             // especially, in uppercase. It also sets targetClass[slot].
             "  "
@@ -218,7 +219,7 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
                     + ".targetClass, "
                     + slot
                     + ");",
-            "  " + dccVar + ".authChecked[" + slot + "] = true;",
+            "  " + dccVar + ".setAuthChecked(" + slot + ");",
             "}"
         };
     }
@@ -1330,7 +1331,7 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
                 // TODO: evaluate the direct access of the target class
                 // "    %'RETURN-TYPE'% ret = %'TARGET-CLASS'%.%'METHOD-NAME'%(%'ARGS'%);",
                 "    %'RETURN-TYPE'% ret;",
-                "    if (%'DCC'%.method[%'METHOD-SLOT'%] == null) {",
+                "    if (!%'DCC'%.hasMethod(%'METHOD-SLOT'%, %'TARGET-CLASS-SLOT'%)) {",
                 "      %'DCC'%.method[%'METHOD-SLOT'%] = reflectMethod(%'DCC'%.targetClass[%'TARGET-CLASS-SLOT'%], \"%'METHOD-NAME'%\", %'PARAM-CLASSES'%);",
                 "    }",
                 "    if (\"%'CURRENT-OWNER'%\".equals(%'DCC'%.ownerName[%'TARGET-CLASS-SLOT'%])) {",
@@ -3051,7 +3052,7 @@ public class JavaCodeWriter extends AstVisitor<JavaCodeWriter.CodeToResolve> {
                 "    %'+ALLOC-COERCED-OUT-ARGS'%",
                 // TODO: evaluate the direct access of the target class
                 // "    %'TARGET-CLASS'%.%'METHOD-NAME'%(%'ARGS'%);",
-                "    if (%'DCC'%.method[%'METHOD-SLOT'%] == null) {",
+                "    if (!%'DCC'%.hasMethod(%'METHOD-SLOT'%, %'TARGET-CLASS-SLOT'%)) {",
                 "      %'DCC'%.method[%'METHOD-SLOT'%] = reflectMethod(%'DCC'%.targetClass[%'TARGET-CLASS-SLOT'%], \"%'METHOD-NAME'%\", %'PARAM-CLASSES'%);",
                 "    }",
                 "    if (\"%'CURRENT-OWNER'%\".equals(%'DCC'%.ownerName[%'TARGET-CLASS-SLOT'%])) {",

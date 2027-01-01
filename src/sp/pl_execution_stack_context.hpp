@@ -48,6 +48,7 @@
 #include "network_callback_sr.hpp"
 #include "method_struct_invoke.hpp"
 #include "pl_connection.hpp"
+#include "privilege_sr.hpp"
 
 // thread_entry.hpp
 namespace cubthread
@@ -241,6 +242,7 @@ namespace cubpl
 	    return error;
 	  }
 
+	m_java_header.passed_number = privilege_get_passed_number (m_thread_p);
 	return conn->send_buffer_args (m_java_header, std::forward<Args> (args)...);
       }
 

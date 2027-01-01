@@ -17,6 +17,7 @@
  */
 
 #include "method_callback.hpp"
+#include "query_cl.h"
 
 #include "dbi.h"
 #include "ddl_log.h"
@@ -547,22 +548,32 @@ send:
       }
     else
       {
-	bool retried = !handler->is_prepared ();
-	int error = retried ? handler->prepare_retry () : NO_ERROR;
+	query_statement_number statement (true);
+
+	int error = NO_ERROR;
+	if (!handler->is_prepared () || db_is_compilation_outdated (handler->get_db_session ()))
+	  {
+	    error = handler->prepare_retry ();
+	  }
 	if (error == NO_ERROR)
 	  {
 	    error = handler->execute (request);
-	  }
 
-	/* XASL cache is not found */
-	if (error == ER_QPROC_INVALID_XASLNODE && !retried)
+	    /* XASL cache is not found */
+	    if (error == ER_QPROC_INVALID_XASLNODE)
+	      {
+		m_error_ctx.clear ();
+		error = handler->prepare_retry ();
+		if (error == NO_ERROR)
+		  {
+		    error = handler->execute (request);
+		  }
+	      }
+	  }
+	if (query_is_refused (error))
 	  {
 	    m_error_ctx.clear ();
-	    error = handler->prepare_retry ();
-	    if (error == NO_ERROR)
-	      {
-		error = handler->execute (request);
-	      }
+	    error = query_set_refused_error (error);
 	  }
 
 	if (er_stmt_fail_get () != NO_ERROR)
@@ -687,6 +698,7 @@ send:
     oid_get_request request;
     request.unpack (unpacker);
 
+    query_statement_number statement (false);
     oid_get_info info = get_oid_handler()->oid_get (request.oid, request.attr_names);
     if (m_error_ctx.has_error())
       {
@@ -709,6 +721,7 @@ send:
 	return xs_pack_and_queue (METHOD_RESPONSE_ERROR, m_error_ctx);
       }
 
+    query_statement_number statement (false);
     int result = get_oid_handler()->oid_put (request.oid, request.attr_names, request.db_values);
     if (m_error_ctx.has_error())
       {
@@ -731,6 +744,7 @@ send:
 
     std::string res; // result for OID_CLASS_NAME
 
+    query_statement_number statement (false);
     int res_code = get_oid_handler()->oid_cmd (oid, cmd, res);
     if (m_error_ctx.has_error())
       {
@@ -758,7 +772,8 @@ send:
 	return xs_pack_and_queue (METHOD_RESPONSE_ERROR, m_error_ctx);
       }
 
-    int result = m_oid_handler->collection_cmd (request.oid, request.command, request.index, request.attr_name,
+    query_statement_number statement (false);
+    int result = get_oid_handler()->collection_cmd (request.oid, request.command, request.index, request.attr_name,
 		 request.value);
 
     if (m_error_ctx.has_error())
@@ -2007,7 +2022,8 @@ exit:
 	// dropped between the caller's compilation and this execution
 	take_error (ER_SP_NOT_EXIST);
       }
-    else if (jsp_check_execute_authorization (routine_mop) != NO_ERROR)
+    else if (jsp_check_execute_authorization (routine_mop) != NO_ERROR
+	     || query_check_execute_privilege (routine_mop) != NO_ERROR)
       {
 	set_execute_auth_error (routine_mop);
 	take_error (ER_FAILED);

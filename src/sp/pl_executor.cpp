@@ -127,6 +127,7 @@ namespace cubpl
   executor::executor (const pl_signature &sig)
     : m_sig (sig)
   {
+    privilege_count_procedure (thread_get_thread_entry_info (), true);
     session *sess = get_session ();
     if (sess)
       {
@@ -140,6 +141,7 @@ namespace cubpl
 
   executor::~executor ()
   {
+    privilege_count_procedure (thread_get_thread_entry_info (), false);
     // destory local resources
     pr_clear_value_vector (m_out_args);
 

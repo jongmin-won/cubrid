@@ -906,7 +906,6 @@ static int
 check_authorization (MOP classobj, SM_CLASS *sm_class, DB_AUTH type)
 {
   int error = NO_ERROR;
-  unsigned int *bits;
 
   /*
    * Callers generally check Au_disable already to avoid the function call.
@@ -929,39 +928,7 @@ check_authorization (MOP classobj, SM_CLASS *sm_class, DB_AUTH type)
     }
   else
     {
-      bits = Au_cache.get_cache_bits (sm_class);
-      if (bits == NULL)
-	{
-	  assert (false);
-	  return er_errid ();
-	}
-
-      if ((*bits & type) != type)
-	{
-	  if (*bits == AU_CACHE_INVALID)
-	    {
-	      /* update the cache and try again */
-	      error = Au_cache.update (DB_OBJECT_CLASS, classobj, sm_class);
-	      if (error == NO_ERROR)
-		{
-		  bits = Au_cache.get_cache_bits (sm_class);
-		  if (bits == NULL)
-		    {
-		      return er_errid ();
-		    }
-		  if ((*bits & type) != type)
-		    {
-		      error = appropriate_error (*bits, type);
-		      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, error, 0);
-		    }
-		}
-	    }
-	  else
-	    {
-	      error = appropriate_error (*bits, type);
-	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, error, 0);
-	    }
-	}
+      error = Au_cache.check (DB_OBJECT_CLASS, classobj, sm_class, type);
     }
 
   return error;

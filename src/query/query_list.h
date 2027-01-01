@@ -793,6 +793,10 @@ enum
 						 * would not store the result, the statement runs it then */
 };
 
+/* the client statement that a request belongs to: its number, and how many statements run around it */
+#define QUERY_STATEMENT_LEVEL_BITS 8
+#define QUERY_STATEMENT_LEVEL_MASK ((1 << QUERY_STATEMENT_LEVEL_BITS) - 1)
+
 /* the plan choices a LIMIT value decides (pt_recompile_for_limit_optimizations) */
 #define XASL_LIMIT_OPT_FLAGS (MRO_CANDIDATE | MRO_IS_USED | SORT_LIMIT_CANDIDATE | SORT_LIMIT_USED)
 

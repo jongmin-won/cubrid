@@ -3763,6 +3763,7 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	      node->info.method_call.on_call_target = node->info.method_call.arg_list;
 	      node->info.method_call.arg_list = node->info.method_call.arg_list->next;
 	      node->info.method_call.on_call_target->next = NULL;
+	      node->info.method_call.missing_procedure = method_name;
 
 	      /*
 	       * When using a session variable in the first arg_list,
@@ -4691,8 +4692,14 @@ pt_find_class_attribute (PARSER_CONTEXT * parser, PT_NODE * cls, PT_NODE * attr)
 	      PT_ERRORc (parser, cls, er_msg ());
 	    }
 	}
+      if (db_err == ER_OBJ_INVALID_ATTRIBUTE)
+	{
+	  /* the check passed, and only the name is not there */
+	  pt_note_privilege (parser, PT_PRIVILEGE_OBJECT, db, DB_AUTH_SELECT);
+	}
       return 0;
     }
+  pt_note_privilege (parser, PT_PRIVILEGE_OBJECT, db, DB_AUTH_SELECT);
 
   attr->info.name.db_object = db;
 
@@ -5484,6 +5491,10 @@ pt_get_all_attributes_and_types (PARSER_CONTEXT * parser, PT_NODE * cls, PT_NODE
   if (class_atts_only)
     {
       att = (DB_ATTRIBUTE *) db_get_class_attributes (object);
+      if (att != NULL)
+	{
+	  pt_note_privilege (parser, PT_PRIVILEGE_OBJECT, object, DB_AUTH_SELECT);
+	}
     }
   else
     {
@@ -8445,6 +8456,7 @@ pt_make_flat_name_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * spec_
   PT_NODE *e_node;
   DB_AUTH type;
   AU_FETCHMODE fetchmode;
+  int save;
 
   if (!spec)
     {
@@ -8493,6 +8505,18 @@ pt_make_flat_name_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * spec_
 	    {
 	      fetchmode = AU_FETCH_READ;
 	      type = AU_SELECT;
+	    }
+
+	  if (parser->privileges != NULL)
+	    {
+	      char realname[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+	      const char *found_name = db_get_class_name (classop);
+
+	      sm_user_specified_name (class_name, realname, DB_MAX_IDENTIFIER_LENGTH);
+	      if (found_name != NULL && intl_identifier_casecmp (realname, found_name) != 0)
+		{
+		  pt_note_synonym (parser, parser->privileges, realname, classop);
+		}
 	    }
 
 	  if (au_fetch_class (classop, &class_, fetchmode, type) == NO_ERROR)
@@ -8575,9 +8599,12 @@ pt_make_flat_name_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * spec_
 	      return 0;
 	    }
 	  /* get list of this class name and all its subclass names */
+	  /* the privilege is checked later: a subclass must not be left out for the lack of it */
+	  AU_SAVE_AND_DISABLE (save);
 	  temp =
 	    pt_make_subclass_list (parser, db, spec->line_number, spec->column_number, spec->info.spec.id,
 				   spec->info.spec.meta_class, NULL);
+	  AU_RESTORE (save);
 	  if (temp == NULL)
 	    {
 	      return NULL;
@@ -9734,6 +9761,7 @@ pt_resolve_using_index (PARSER_CONTEXT * parser, PT_NODE * index, PT_NODE * from
 
 		  return NULL;
 		}
+	      pt_note_privilege (parser, PT_PRIVILEGE_OBJECT, classop, DB_AUTH_SELECT);
 	      if (index->info.name.original != NULL)
 		{
 		  cons = classobj_find_class_index (class_, index->info.name.original);
@@ -9795,6 +9823,7 @@ pt_resolve_using_index (PARSER_CONTEXT * parser, PT_NODE * index, PT_NODE * from
 
 	      return NULL;
 	    }
+	  pt_note_privilege (parser, PT_PRIVILEGE_OBJECT, classop, DB_AUTH_SELECT);
 	  cons = classobj_find_class_index (class_, index->info.name.original);
 	  if (cons != NULL && (cons->index_status == SM_NORMAL_INDEX))
 	    {
@@ -10368,7 +10397,19 @@ get_natural_join_attrs_from_pt_spec (PARSER_CONTEXT * parser, PT_NODE * node)
 	  return NULL;
 	}
 
-      db_attrs = db_get_attributes (cls);
+      if (node->info.spec.meta_class == PT_META_CLASS)
+	{
+	  db_attrs = db_get_attributes (cls);
+	  if (db_attrs != NULL)
+	    {
+	      pt_note_privilege (parser, PT_PRIVILEGE_OBJECT, cls, DB_AUTH_SELECT);
+	    }
+	}
+      else
+	{
+	  /* the privilege is checked later: without the common columns the join would lose its condition */
+	  db_attrs = db_get_attributes_force (cls);
+	}
       if (db_attrs == NULL)
 	{
 	  return NULL;

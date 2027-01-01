@@ -266,6 +266,7 @@ struct or_class
 
 extern void or_class_rep_dir (RECDES * record, OID * rep_dir_p);
 extern void or_class_hfid (RECDES * record, HFID * hfid);
+extern void or_class_owner (RECDES * record, OID * owner);
 extern void or_class_tde_algorithm (RECDES * record, TDE_ALGORITHM * tde_algo);
 extern bool or_class_is_replication_on (RECDES * record);
 #if defined (ENABLE_UNUSED_FUNCTION)

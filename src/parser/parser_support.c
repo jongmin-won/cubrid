@@ -8469,6 +8469,7 @@ pt_make_query_showstmt (PARSER_CONTEXT * parser, unsigned int type, PT_NODE * ar
 
   /* get show column info */
   meta = showstmt_get_metadata ((SHOWSTMT_TYPE) type);
+  PT_PRIVILEGE_LIST *privileges = pt_new_privilege_list (parser, true);
 
   if (meta->only_for_dba)
     {
@@ -8477,6 +8478,10 @@ pt_make_query_showstmt (PARSER_CONTEXT * parser, unsigned int type, PT_NODE * ar
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, meta->alias_print);
 	  PT_ERRORc (parser, NULL, er_msg ());
 	  return NULL;
+	}
+      if (privileges != NULL)
+	{
+	  pt_add_privilege (parser, privileges, Au_user, PT_PRIVILEGE_DBA, NULL, DB_AUTH_NONE);
 	}
     }
 
@@ -8488,6 +8493,7 @@ pt_make_query_showstmt (PARSER_CONTEXT * parser, unsigned int type, PT_NODE * ar
     {
       return NULL;
     }
+  query->privileges = privileges;
 
   PT_SELECT_INFO_SET_FLAG (query, PT_SELECT_INFO_READ_ONLY);
 
@@ -8819,7 +8825,10 @@ pt_help_show_create_table (PARSER_CONTEXT * parser, PT_NODE * table_name, string
     }
 
   object_printer obj_print (strbuf);
-  obj_print.describe_class (class_op);
+  if (db_check_authorization (class_op, DB_AUTH_SELECT) == NO_ERROR)
+    {
+      obj_print.describe_class (class_op);
+    }
 
   if (strbuf.len () == 0)
     {
@@ -8836,6 +8845,10 @@ pt_help_show_create_table (PARSER_CONTEXT * parser, PT_NODE * table_name, string
 	{
 	  PT_ERRORc (parser, table_name, er_msg ());
 	}
+    }
+  else
+    {
+      pt_note_privilege (parser, PT_PRIVILEGE_OBJECT, class_op, DB_AUTH_SELECT);
     }
 }
 
@@ -8868,7 +8881,11 @@ pt_make_query_show_create_table (PARSER_CONTEXT * parser, PT_NODE * table_name)
       return NULL;
     }
 
+  /* this runs while the statement is parsed: its node takes the list */
+  PT_PRIVILEGE_LIST *privileges = parser->privileges = pt_new_privilege_list (parser, true);
+
   pt_help_show_create_table (parser, table_name, strbuf);
+  parser->privileges = NULL;
   if (strbuf.len () == 0)
     {
       return NULL;
@@ -8879,6 +8896,7 @@ pt_make_query_show_create_table (PARSER_CONTEXT * parser, PT_NODE * table_name)
     {
       return NULL;
     }
+  select->privileges = privileges;
 
   PT_SELECT_INFO_SET_FLAG (select, PT_SELECT_INFO_READ_ONLY);
 

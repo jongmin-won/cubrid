@@ -55,6 +55,7 @@ namespace cubmethod
   header::pack (cubpacking::packer &serializator) const
   {
     serializator.pack_bigint (id);
+    serializator.pack_bigint (passed_number);
     serializator.pack_int (command);
   }
 
@@ -62,6 +63,7 @@ namespace cubmethod
   header::get_packed_size (cubpacking::packer &serializator, std::size_t start_offset) const
   {
     size_t size = serializator.get_packed_bigint_size (start_offset); // id
+    size += serializator.get_packed_bigint_size (size); // passed_number
     size += serializator.get_packed_int_size (size); // command
     return size;
   }
@@ -70,6 +72,7 @@ namespace cubmethod
   header::unpack (cubpacking::unpacker &deserializator)
   {
     deserializator.unpack_bigint (id);
+    deserializator.unpack_bigint (passed_number);
     deserializator.unpack_int (command);
   }
 

@@ -52,6 +52,7 @@
 #include "query_executor.h"
 #include "transaction_sr.h"
 #include "pl_sr.h"
+#include "privilege_sr.hpp"
 #include "vacuum.h"
 #include "internal_lob_file.hpp"
 #include "serial.h"
@@ -79,6 +80,7 @@
 #include "es.h"
 #include "db.h"
 #include "db_query.h"
+#include "query_cl.h"
 #include "dbtype.h"
 #include "compile_context.h"
 
@@ -8121,6 +8123,158 @@ qmgr_give_up_result (char *page, QUERY_ID * query_idp)
 }
 #endif /* CS_MODE */
 
+/* the privilege the last execution was refused for, kind -1 for none */
+static XASL_PRIVILEGE qmgr_Refused_privilege = { OID_INITIALIZER, OID_INITIALIZER, -1, 0 };
+
+/*
+ * qmgr_get_refused_privilege - the privilege the last execution was refused for
+ *   return: false if it was not refused
+ */
+bool
+qmgr_get_refused_privilege (XASL_PRIVILEGE * privilege)
+{
+  *privilege = qmgr_Refused_privilege;
+  return qmgr_Refused_privilege.kind != -1;
+}
+
+void
+qmgr_clear_refused_privilege (void)
+{
+  qmgr_Refused_privilege.kind = -1;
+}
+
+#if defined(CS_MODE)
+/*
+ * qmgr_unpack_refused_privilege - keep what privilege_pack_refused () packed
+ */
+static char *
+qmgr_unpack_refused_privilege (char *ptr)
+{
+  ptr = or_unpack_int (ptr, &qmgr_Refused_privilege.kind);
+  ptr = or_unpack_int (ptr, &qmgr_Refused_privilege.auth);
+  return or_unpack_oid (ptr, &qmgr_Refused_privilege.object);
+}
+#endif /* CS_MODE */
+
+/*
+ * tran_get_auth_epoch - the authorization epoch now
+ *   return: error code
+ */
+int
+tran_get_auth_epoch (INT64 * epoch)
+{
+#if defined(CS_MODE)
+  OR_ALIGNED_BUF (OR_INT64_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  int error = net_client_request (NET_SERVER_TM_GET_AUTH_EPOCH, NULL, 0, reply, OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0,
+				  NULL, 0);
+
+  if (error == NO_ERROR)
+    {
+      (void) or_unpack_int64 (reply, epoch);
+    }
+  return error;
+#else /* CS_MODE */
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  *epoch = logtb_get_auth_epoch ();
+  exit_server (*thread_p);
+  return NO_ERROR;
+#endif /* !CS_MODE */
+}
+
+/*
+ * qmgr_get_granted_privileges - the privileges granted to a user and its groups on an object now
+ *   return: error code
+ *   type(in): DB_OBJECT_TYPE
+ *   object(in): NULL OID for a system object
+ *   bits(out):
+ */
+int
+qmgr_get_granted_privileges (const OID * user, int type, const OID * object, unsigned int *bits)
+{
+  int error = ER_FAILED, granted_bits = 0;
+#if defined(CS_MODE)
+  OR_ALIGNED_BUF (OR_OID_SIZE * 2 + OR_INT_SIZE) a_request;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
+  char *request = OR_ALIGNED_BUF_START (a_request);
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr;
+  int req_error;
+
+  ptr = or_pack_oid (request, user);
+  ptr = or_pack_oid (ptr, object);
+  ptr = or_pack_int (ptr, type);
+
+  req_error = net_client_request (NET_SERVER_QM_GET_GRANTED_PRIVILEGES, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
+				  OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  if (req_error)
+    {
+      return req_error;
+    }
+  ptr = or_unpack_int (reply, &error);
+  ptr = or_unpack_int (ptr, &granted_bits);
+#else /* CS_MODE */
+  THREAD_ENTRY *thread_p = enter_server ();
+
+  error = privilege_get_granted (thread_p, user, type, object, &granted_bits);
+  exit_server (*thread_p);
+#endif /* !CS_MODE */
+  *bits = (unsigned int) granted_bits;
+  return error;
+}
+
+/*
+ * qmgr_check_privileges - have the server decide the privileges of a statement that runs without a plan
+ *   return: error code, ER_QPROC_INVALID_XASLNODE if the users do not have the privileges
+ *   is_kept(out): whether it holds until the statement ends
+ */
+int
+qmgr_check_privileges (int n_privileges, const XASL_PRIVILEGE * privileges, bool * is_kept)
+{
+#if defined(CS_MODE)
+  int error = ER_FAILED, req_error, kept;
+  int request_size = OR_BIGINT_SIZE + OR_INT_SIZE + n_privileges * (OR_OID_SIZE * 2 + OR_INT_SIZE * 2);
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2 + OR_REFUSED_PRIVILEGE_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *request, *ptr;
+
+  qmgr_clear_refused_privilege ();
+
+  request = (char *) malloc (request_size);
+  if (request == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) request_size);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  ptr = or_pack_int64 (request, query_get_statement ());
+  ptr = or_pack_int (ptr, n_privileges);
+  for (int i = 0; i < n_privileges; i++)
+    {
+      ptr = or_pack_oid (ptr, &privileges[i].user);
+      ptr = or_pack_oid (ptr, &privileges[i].object);
+      ptr = or_pack_int (ptr, privileges[i].kind);
+      ptr = or_pack_int (ptr, privileges[i].auth);
+    }
+
+  req_error = net_client_request (NET_SERVER_QM_CHECK_PRIVILEGES, request, request_size, reply,
+				  OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
+  free_and_init (request);
+  if (req_error)
+    {
+      return req_error;
+    }
+  ptr = or_unpack_int (reply, &kept);
+  *is_kept = kept != 0;
+  ptr = or_unpack_int (ptr, &error);
+  (void) qmgr_unpack_refused_privilege (ptr);
+  return error;
+#else /* CS_MODE */
+  *is_kept = false;
+  return NO_ERROR;
+#endif /* !CS_MODE */
+}
+
 /*
  * qmgr_execute_query - Send a SERVER_QM_EXECUTE request to the server
  *
@@ -8154,9 +8308,9 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
   int req_error, senddata_size, replydata_size_listid, replydata_size_page, replydata_size_plan;
   char *request, *reply, *senddata = NULL;
   char *replydata_listid = NULL, *replydata_page = NULL, *replydata_plan = NULL, *ptr;
-  OR_ALIGNED_BUF (OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE
+  OR_ALIGNED_BUF (OR_BIGINT_SIZE + OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE
 		  + OR_PTR_SIZE * NET_DEFER_END_QUERIES_MAX + EXECUTE_QUERY_MAX_ARGUMENT_DATA_SIZE) a_request;
-  OR_ALIGNED_BUF (OR_INT_SIZE * 7 + OR_PTR_ALIGNED_SIZE + OR_CACHE_TIME_SIZE) a_reply;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 7 + OR_PTR_ALIGNED_SIZE + OR_CACHE_TIME_SIZE + OR_REFUSED_PRIVILEGE_SIZE) a_reply;
   int i, request_len, n_end_queries;
   const DB_VALUE *dbval;
   CACHE_TIME local_srv_cache_time;
@@ -8212,7 +8366,7 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
 
   /* pack XASL file id (XASL_ID), number of parameter values, size of the send data, and query execution mode flag as a
    * request data */
-  ptr = request;
+  ptr = or_pack_int64 (request, query_get_statement ());
   OR_PACK_XASL_ID (ptr, xasl_id);
   ptr = or_pack_int (ptr, dbval_cnt);
   ptr = or_pack_int (ptr, senddata_size);
@@ -8230,7 +8384,7 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
     {
       ptr = or_pack_ptr (ptr, net_Deferred_end_queries[i]);
     }
-  request_len = OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE + OR_PTR_SIZE * n_end_queries;
+  request_len = OR_BIGINT_SIZE + OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE + OR_PTR_SIZE * n_end_queries;
   /* emptied before the request, because a stored procedure it calls closes queries of its own meanwhile.
    * The queries stay for a request that will not run: one of a statement that has to fail is not sent
    * (net_client_check_stmt_fail ()), and the server refuses one of a prepared transaction
@@ -8270,6 +8424,7 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
       /* Execute with data buffer. The data has big size. */
     }
 
+  qmgr_clear_refused_privilege ();
   req_error =
     net_client_request_with_callback (NET_SERVER_QM_QUERY_EXECUTE, request, request_len, reply,
 				      OR_ALIGNED_BUF_SIZE (a_reply), senddata, senddata_size, NULL, 0,
@@ -8295,6 +8450,7 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
       /* fourth argument should be query_id */
       ptr = or_unpack_ptr (reply + OR_INT_SIZE * 4, query_idp);
       OR_UNPACK_CACHE_TIME (ptr, &local_srv_cache_time);
+      ptr = qmgr_unpack_refused_privilege (ptr);
       if (srv_cache_time)
 	{
 	  memcpy (srv_cache_time, &local_srv_cache_time, sizeof (CACHE_TIME));
@@ -8405,9 +8561,9 @@ qmgr_prepare_and_execute_query (char *xasl_stream, int xasl_stream_size, QUERY_I
   int i, size;
   char *ptr, *senddata, *replydata;
   DB_VALUE *dbval;
-  OR_ALIGNED_BUF (OR_INT_SIZE * 4) a_request;
+  OR_ALIGNED_BUF (OR_BIGINT_SIZE + OR_INT_SIZE * 4) a_request;
   char *request;
-  OR_ALIGNED_BUF (OR_INT_SIZE * 4 + OR_PTR_ALIGNED_SIZE) a_reply;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 4 + OR_PTR_ALIGNED_SIZE + OR_REFUSED_PRIVILEGE_SIZE) a_reply;
   char *reply;
   char *page_ptr;
   int page_size, dummy_plan_size;
@@ -8441,7 +8597,8 @@ qmgr_prepare_and_execute_query (char *xasl_stream, int xasl_stream_size, QUERY_I
 	}
     }
 
-  ptr = or_pack_int (request, dbval_cnt);
+  ptr = or_pack_int64 (request, query_get_statement ());
+  ptr = or_pack_int (ptr, dbval_cnt);
   ptr = or_pack_int (ptr, senddata_size);
   ptr = or_pack_int (ptr, flag);
   ptr = or_pack_int (ptr, query_timeout);
@@ -8455,6 +8612,7 @@ qmgr_prepare_and_execute_query (char *xasl_stream, int xasl_stream_size, QUERY_I
   /* change senddata_size as real packing size */
   senddata_size = CAST_BUFLEN (ptr - senddata);
 
+  qmgr_clear_refused_privilege ();
   req_error = net_client_request_with_callback (NET_SERVER_QM_QUERY_PREPARE_AND_EXECUTE, request,
 						OR_ALIGNED_BUF_SIZE (a_request), reply,
 						OR_ALIGNED_BUF_SIZE (a_reply), xasl_stream,
@@ -8467,6 +8625,7 @@ qmgr_prepare_and_execute_query (char *xasl_stream, int xasl_stream_size, QUERY_I
       ptr = or_unpack_int (ptr, &page_size);
       ptr = or_unpack_int (ptr, &dummy_plan_size);
       ptr = or_unpack_ptr (ptr, query_idp);
+      (void) qmgr_unpack_refused_privilege (ptr);
 
       /* not interested in the return size in the reply buffer, should do some kind of range checking here */
       if (replydata != NULL && size)
@@ -12816,8 +12975,9 @@ cleanup:
 }
 
 int
-pl_call (const cubpl::pl_signature & sig, const std::vector < std::reference_wrapper < DB_VALUE >> &args,
-	 std::vector < DB_VALUE > &out_args, DB_VALUE & result)
+pl_call (const cubpl::pl_signature & sig, const XASL_PRIVILEGE & privilege,
+	 const std::vector < std::reference_wrapper < DB_VALUE >> &args, std::vector < DB_VALUE > &out_args,
+	 DB_VALUE & result)
 {
   int req_error = NO_ERROR;
 #if defined(CS_MODE)
@@ -12827,7 +12987,8 @@ pl_call (const cubpl::pl_signature & sig, const std::vector < std::reference_wra
   packing_packer packer;
   cubmem::extensible_block eb;
   int query_timeout = tran_get_query_timeout ();
-  packer.set_buffer_and_pack_all (eb, sig, args, query_timeout);
+  packer.set_buffer_and_pack_all (eb, sig, (std::int64_t) query_get_statement (), privilege.user, privilege.object,
+				  privilege.kind, privilege.auth, args, query_timeout);
 
   {
     OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
@@ -13850,9 +14011,10 @@ stream_from_init (int stream_kind, const char *config, int config_len, int flags
       memcpy (ptr + config_len, data, data_len);
     }
 
-  OR_ALIGNED_BUF (2 * OR_INT_SIZE + OR_BIGINT_SIZE) a_reply;
+  OR_ALIGNED_BUF (2 * OR_INT_SIZE + OR_BIGINT_SIZE + OR_REFUSED_PRIVILEGE_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
+  qmgr_clear_refused_privilege ();
   int req_error = net_client_request (NET_SERVER_STREAM_INIT, request, request_size, reply,
 				      OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
   if (!req_error)
@@ -13860,6 +14022,7 @@ stream_from_init (int stream_kind, const char *config, int config_len, int flags
       ptr = or_unpack_int (reply, &rc);
       ptr = or_unpack_int (ptr, &ends);
       ptr = or_unpack_int64 (ptr, &final_count);
+      (void) qmgr_unpack_refused_privilege (ptr);
     }
   rc = stream_request_error (req_error, rc);
 
@@ -13971,6 +14134,7 @@ internal_lob_dml_from_init (const XASL_ID * xasl_id, int dbval_count, const DB_V
   char *packed_dbvals_size_ptr;
   char *packed_dbvals_ptr;
   int packed_dbvals_length;
+  INT64 statement;
   int error;
 
   if (xasl_id == NULL || XASL_ID_IS_NULL (xasl_id) || dbval_count < 0 || (dbval_count > 0 && dbvals == NULL)
@@ -13998,7 +14162,7 @@ internal_lob_dml_from_init (const XASL_ID * xasl_id, int dbval_count, const DB_V
 	}
     }
 
-  config_size = OR_INT_SIZE + OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE
+  config_size = OR_INT_SIZE + OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE + OR_INT64_SIZE
     + (size_t) slot_count *INTERNAL_LOB_DML_SLOT_CONFIG_SIZE + packed_dbvals_size;
   if (config_size > INT_MAX)
     {
@@ -14017,6 +14181,8 @@ internal_lob_dml_from_init (const XASL_ID * xasl_id, int dbval_count, const DB_V
       goto exit;
     }
 
+  statement = query_get_statement ();
+
   ptr = or_pack_int (config, INTERNAL_LOB_DML_CONFIG_VERSION);
   OR_PACK_XASL_ID (ptr, xasl_id);
   ptr = or_pack_int (ptr, dbval_count);
@@ -14026,6 +14192,8 @@ internal_lob_dml_from_init (const XASL_ID * xasl_id, int dbval_count, const DB_V
   OR_PACK_CACHE_TIME (ptr, client_cache_time);
   ptr = or_pack_int (ptr, query_timeout);
   ptr = or_pack_int (ptr, slot_count);
+  OR_PUT_INT64 (ptr, &statement);
+  ptr += OR_INT64_SIZE;
 
   for (int i = 0; i < slot_count; i++)
     {
@@ -14119,11 +14287,12 @@ internal_lob_dml_from_end (INT64 * count)
   char *replydata_listid = NULL, *replydata_page = NULL;
   int replydata_listid_size = 0, replydata_page_size = 0;
 
-  OR_ALIGNED_BUF (2 * OR_INT_SIZE + OR_BIGINT_SIZE) a_reply;
+  OR_ALIGNED_BUF (2 * OR_INT_SIZE + OR_BIGINT_SIZE + OR_REFUSED_PRIVILEGE_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
   *count = 0;
 
+  qmgr_clear_refused_privilege ();
   int req_error = net_client_request_with_callback (NET_SERVER_INTERNAL_LOB_DML_END, NULL, 0, reply,
 						    OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0, &replydata_listid,
 						    &replydata_listid_size, &replydata_page, &replydata_page_size,
@@ -14137,6 +14306,7 @@ internal_lob_dml_from_end (INT64 * count)
       char *ptr;
       ptr = or_unpack_int (reply + OR_INT_SIZE, &rc);	/* past END_CALLBACK */
       ptr = or_unpack_int64 (ptr, count);
+      (void) qmgr_unpack_refused_privilege (ptr);
     }
   rc = stream_request_error (req_error, rc);
   if (rc != NO_ERROR)

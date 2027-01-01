@@ -34,6 +34,7 @@
 #include "locator_cl.h"
 #include "memory_alloc.h"
 #include "schema_manager.h"
+#include "query_cl.h"
 #include "parser_message.h"
 #include "view_transform.h"
 #include "intl_support.h"
@@ -42,6 +43,12 @@
 #include "execute_statement.h"
 #include "transaction_cl.h"
 #include "dbtype.h"
+
+#include <new>
+#include <vector>
+
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 typedef struct trigger_exec_info TRIGGER_EXEC_INFO;
 struct trigger_exec_info
@@ -106,6 +113,7 @@ static PT_NODE *pt_clear_semi_anti_do_not_fold (PARSER_CONTEXT * parser, PT_NODE
 static PT_NODE *pt_set_trigger_obj_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_set_trigger_obj_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static DB_CLASS_MODIFICATION_STATUS pt_check_modified_privileges (PT_NODE * statement, bool refetch_decached);
 static PT_NODE *pt_has_modified_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static DB_CLASS_MODIFICATION_STATUS pt_check_class_chn (MOP clsmop, int *chn, bool refetch_decached);
 static PT_NODE *pt_has_modified_kept_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
@@ -913,6 +921,202 @@ pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *conti
 }
 
 /*
+ * pt_record_privilege_chn () - record the name and the CHN of the classes and the views the privileges of a statement
+ *                              name, so that pt_check_modified_privileges () can detect a later change. A statement that
+ *                              the client checks finds them, and the servers, by the names when it runs
+ */
+void
+pt_record_privilege_chn (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  if (statement->privileges == NULL)
+    {
+      return;
+    }
+  for (PT_PRIVILEGE * privilege = statement->privileges->first; privilege != NULL; privilege = privilege->next)
+    {
+      if (privilege->kind == PT_PRIVILEGE_SERVER && pt_is_checked_by_client (statement))
+	{
+	  privilege->name = do_get_server_name (parser, privilege->object);
+	  if (privilege->name == NULL)
+	    {
+	      PT_ERRORc (parser, statement, er_msg ());
+	    }
+	}
+      if (privilege->kind != PT_PRIVILEGE_OBJECT || privilege->auth == DB_AUTH_EXECUTE)
+	{
+	  continue;
+	}
+      if (locator_flush_class (privilege->object) != NO_ERROR)
+	{
+	  PT_ERRORc (parser, statement, er_msg ());
+	}
+      privilege->name = pt_append_string (parser, NULL, sm_ch_name ((MOBJ) privilege->object->object));
+      privilege->chn = locator_get_cache_coherency_number (privilege->object);
+      privilege->schema_undo_epoch = tran_get_schema_undo_epoch ();
+    }
+}
+
+/*
+ * pt_is_compiled_for_other_user () - whether the privileges and the names of a statement are those of another user than
+ *                                    the current one
+ */
+bool
+pt_is_compiled_for_other_user (const PT_NODE * statement)
+{
+  return statement->privileges != NULL && !ws_is_same_object (statement->privileges->compiled_by, Au_user);
+}
+
+/*
+ * pt_check_modified_privileges () - check whether a class or a view the privileges of a statement name has changed, or
+ *                                   a synonym it goes through stands for another class now. A statement that the
+ *                                   client checks does not depend on it (do_check_statement_privileges ())
+ *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
+ *   refetch_decached(in): see pt_check_modified_classes ()
+ */
+static DB_CLASS_MODIFICATION_STATUS
+pt_check_modified_privileges (PT_NODE * statement, bool refetch_decached)
+{
+  DB_CLASS_MODIFICATION_STATUS status;
+
+  if (statement == NULL || statement->privileges == NULL || pt_is_checked_by_client (statement))
+    {
+      return DB_CLASS_NOT_MODIFIED;
+    }
+
+  for (PT_PRIVILEGE * privilege = statement->privileges->first; privilege != NULL; privilege = privilege->next)
+    {
+      if (privilege->kind != PT_PRIVILEGE_OBJECT || privilege->auth == DB_AUTH_EXECUTE)
+	{
+	  continue;
+	}
+      if (privilege->chn == NULL_CHN)
+	{
+	  privilege->schema_undo_epoch = tran_get_schema_undo_epoch ();
+	}
+      else if (refetch_decached && privilege->schema_undo_epoch != tran_get_schema_undo_epoch ())
+	{
+	  return DB_CLASS_MODIFIED;
+	}
+      status = pt_check_class_chn (privilege->object, &privilege->chn, refetch_decached);
+      if (status != DB_CLASS_NOT_MODIFIED)
+	{
+	  return status;
+	}
+    }
+
+  return DB_CLASS_NOT_MODIFIED;
+}
+
+/*
+ * pt_has_modified_synonym () - check whether a synonym a statement goes through stands for another class now
+ *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
+ */
+DB_CLASS_MODIFICATION_STATUS
+pt_has_modified_synonym (PT_NODE * statement)
+{
+  if (statement->privileges == NULL)
+    {
+      return DB_CLASS_NOT_MODIFIED;
+    }
+
+  for (PT_USED_SYNONYM * synonym = statement->privileges->synonyms; synonym != NULL; synonym = synonym->next)
+    {
+      DB_OBJECT *target = sm_find_class (synonym->name);
+
+      if (target == NULL && er_errid () != ER_LC_UNKNOWN_CLASSNAME)
+	{
+	  return DB_CLASS_ERROR;
+	}
+      if (target == NULL || !ws_is_same_object (target, synonym->target))
+	{
+	  return DB_CLASS_MODIFIED;
+	}
+    }
+
+  return DB_CLASS_NOT_MODIFIED;
+}
+
+/*
+ * pt_has_undone_synonym () - whether a rollback may have undone the change of a synonym a statement was compiled through.
+ *                            What the synonym stands for now is not asked: that takes a request
+ */
+bool
+pt_has_undone_synonym (const PT_NODE * statement)
+{
+  if (statement->privileges == NULL)
+    {
+      return false;
+    }
+
+  for (const PT_USED_SYNONYM * synonym = statement->privileges->synonyms; synonym != NULL; synonym = synonym->next)
+    {
+      if (synonym->schema_undo_epoch != tran_get_schema_undo_epoch ())
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * pt_lock_classes () - take in one request the class locks a new compilation's class prefetch takes
+ *                      (pt_class_pre_fetch ()) and those of the other classes and views the privileges of a statement
+ *                      name. The request also brings the classes: finding them afterwards stays in the workspace.
+ *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED if one of them is gone, or DB_CLASS_ERROR
+ *   statement(in):
+ *   num_classes(in): the number of classes the prefetch locked, 0 to lock only those the privileges name
+ *   classes(in):
+ *   need_subclasses(in):
+ */
+DB_CLASS_MODIFICATION_STATUS
+pt_lock_classes (PT_NODE * statement, int num_classes, char **classes, const int *need_subclasses)
+{
+  try
+  {
+    std::vector < const char *>names (classes, classes + num_classes);
+    std::vector < int >subclasses (need_subclasses, need_subclasses + num_classes);
+
+    for (const PT_PRIVILEGE * privilege = statement->privileges != NULL ? statement->privileges->first : NULL;
+	 privilege != NULL; privilege = privilege->next)
+      {
+	bool is_named = (privilege->kind != PT_PRIVILEGE_OBJECT || privilege->name == NULL);
+
+	for (size_t i = 0; i < names.size () && !is_named; i++)
+	  {
+	    is_named = (strcmp (names[i], privilege->name) == 0);
+	  }
+	if (!is_named)
+	  {
+	    names.push_back (privilege->name);
+	    subclasses.push_back (0);
+	  }
+      }
+
+    /* no count optimization flag, which sends the hint to the server even for locked classes: an execution that
+     * counts loads the class statistics it needs itself (qexec_evaluate_aggregates_optimize ()) */
+    std::vector < LOCK > locks (names.size (), SCH_S_LOCK);
+    std::vector < LC_PREFETCH_FLAGS > flags (names.size (), LC_PREF_FLAG_LOCK);
+
+    switch (locator_lockhint_classes ((int) names.size (), names.data (), locks.data (), subclasses.data (),
+				      flags.data (), true, NULL_LOCK))
+      {
+      case LC_CLASSNAME_EXIST:
+	return DB_CLASS_NOT_MODIFIED;
+      case LC_CLASSNAME_DELETED:
+	return DB_CLASS_MODIFIED;
+      default:
+	return DB_CLASS_ERROR;
+      }
+  }
+  catch (const std::bad_alloc &)
+  {
+    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOCK));
+    return DB_CLASS_ERROR;
+  }
+}
+
+/*
  * pt_has_modified_class -
  *   return:
  *
@@ -923,10 +1127,101 @@ DB_CLASS_MODIFICATION_STATUS
 pt_has_modified_class (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   DB_CLASS_MODIFICATION_STATUS status = DB_CLASS_NOT_MODIFIED;
+  int num_unlocked = 0;
+
+  if (pt_is_compiled_for_other_user (statement))
+    {
+      return DB_CLASS_MODIFIED;
+    }
+
+  for (PT_PRIVILEGE * privilege = statement->privileges != NULL && !pt_is_checked_by_client (statement)
+       ? statement->privileges->first : NULL; privilege != NULL; privilege = privilege->next)
+    {
+      if (privilege->name == NULL)
+	{
+	  continue;
+	}
+      if (privilege->object->decached)
+	{
+	  /* the class might be aborted. The request for the locks would fetch it again and hide that */
+	  return DB_CLASS_MODIFIED;
+	}
+      if (ws_get_lock (privilege->object) == NULL_LOCK)
+	{
+	  num_unlocked++;
+	}
+    }
+  if (num_unlocked > 1)
+    {
+      status = pt_lock_classes (statement, 0, NULL, NULL);
+      if (status != DB_CLASS_NOT_MODIFIED)
+	{
+	  return status;
+	}
+    }
 
   parser_walk_tree (parser, statement, pt_has_modified_class_helper, &status, NULL, NULL);
+  if (status == DB_CLASS_NOT_MODIFIED)
+    {
+      status = pt_check_modified_privileges (statement, false);
+    }
 
   return status;
+}
+
+/*
+ * pt_find_decached_class () - walk helper of pt_has_decached_class ()
+ */
+static PT_NODE *
+pt_find_decached_class (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_NODE *classes = NULL;
+
+  if (node->node_type == PT_SPEC)
+    {
+      classes = node->info.spec.flat_entity_list;
+    }
+  else if (node->node_type == PT_SELECT)
+    {
+      classes = node->info.query.q.select.fk_reduced_classes;
+    }
+  for (; classes != NULL; classes = classes->next)
+    {
+      const DB_OBJECT *class_ = classes->info.name.db_object;
+      const DB_OBJECT *view = classes->info.name.virt_object;
+
+      if ((class_ != NULL && class_->decached) || (view != NULL && view->decached))
+	{
+	  *(bool *) arg = true;
+	  *continue_walk = PT_STOP_WALK;
+	  break;
+	}
+    }
+  return node;
+}
+
+/*
+ * pt_has_decached_class () - whether a class or a view that pt_has_modified_class () checks was thrown away since, as
+ *			      every one is by a rollback
+ */
+bool
+pt_has_decached_class (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  bool found = false;
+
+  if (statement->privileges != NULL && !pt_is_checked_by_client (statement))
+    {
+      for (const PT_PRIVILEGE * privilege = statement->privileges->first; privilege != NULL;
+	   privilege = privilege->next)
+	{
+	  if (privilege->name != NULL && privilege->object->decached)
+	    {
+	      return true;
+	    }
+	}
+    }
+  parser_walk_tree (parser, statement, pt_find_decached_class, &found, NULL, NULL);
+  return found;
 }
 
 /*
@@ -947,6 +1242,17 @@ pt_has_modified_kept_class (PARSER_CONTEXT * parser, PT_NODE * statement)
   DB_CLASS_MODIFICATION_STATUS status = DB_CLASS_NOT_MODIFIED;
 
   parser_walk_tree (parser, statement, pt_has_modified_kept_class_helper, &status, NULL, NULL);
+  if (status == DB_CLASS_NOT_MODIFIED)
+    {
+      status = pt_check_modified_privileges (statement, true);
+    }
+  /* a repeatable read transaction keeps the class it was compiled with: a synonym is found by its latest row, which
+   * conflicts with the snapshot */
+  if (status == DB_CLASS_NOT_MODIFIED && !pt_is_checked_by_client (statement)
+      && TM_TRAN_ISOLATION () < TRAN_REPEATABLE_READ)
+    {
+      status = pt_has_modified_synonym (statement);
+    }
 
   return status;
 }
@@ -983,7 +1289,8 @@ pt_check_modified_classes (PT_NODE * classes, bool refetch_decached)
 	  return DB_CLASS_MODIFIED;
 	}
 
-      if (refetch_decached && class_->info.name.chn_schema_undo_epoch != tran_get_schema_undo_epoch ())
+      if (refetch_decached && class_->info.name.db_object_chn != NULL_CHN
+	  && class_->info.name.chn_schema_undo_epoch != tran_get_schema_undo_epoch ())
 	{
 	  /* the CHN may be one of a schema change that was rolled back, and a later change can reach it again */
 	  return DB_CLASS_MODIFIED;
@@ -1719,6 +2026,15 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
   if (statement_p == NULL || *statement_p == NULL)
     return NULL;
   statement = *statement_p;
+  if (parser->flag.answers_by_privilege && query_refresh_privileges () != NO_ERROR)
+    {
+      return NULL;
+    }
+  parser->privileges = pt_new_privilege_list (parser, !Au_disable);
+  if (parser->privileges == NULL)
+    {
+      return NULL;
+    }
 
   /* If this is an update object statement, setup a spec to allow binding to the :obj parameter.  This code was copied
    * from some other pt_ function, should consider making this a subroutine if it is generally useful. */
@@ -1766,6 +2082,12 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
       statement = pt_compile (parser, statement);
 
       parser->flag.is_parsing_trigger = 0;
+
+      if (er_stmt_fail_blocks_request ())
+	{
+	  /* a name that could not be looked up may have been taken for something else */
+	  statement = NULL;
+	}
     }
 
   /* A remote DML sink in the action is checked when the action runs. CREATE TRIGGER checks it too,
@@ -1795,34 +2117,38 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
       int text_start, text_end;
 
       /* The text stays as it is when it can, with the owner of each table it names without one.
-       * The text printed from the compiled statement is kept otherwise. */
-      text_start = (int) strlen (TRIGGER_SCOPE_PREFIX);
-      text_end = text_start + (int) strlen (trigger_stmt);
-      if (with_evaluate)
+       * The text printed from the compiled statement is kept otherwise.
+       * A trigger that exists keeps the text of the catalog, which is what it is compiled from again. */
+      if (at_create)
 	{
-	  text_start += (int) strlen (EVAL_PREFIX);
-	  text_end -= (int) strlen (EVAL_SUFFIX);
-	}
-      written = pt_trigger_text_as_written (parser, expression, stmt_str, 0, text_start, text_end, true);
-      if (written != NULL)
-	{
-	  new_trigger_stmt_str = strdup (written);
-	}
-      else
-	{
-	  new_trigger_stmt_str = change_trigger_action_query (parser, expression, with_evaluate);
-	}
-      if (new_trigger_stmt_str == NULL)
-	{
-	  assert (false);
-	  return NULL;
-	}
+	  text_start = (int) strlen (TRIGGER_SCOPE_PREFIX);
+	  text_end = text_start + (int) strlen (trigger_stmt);
+	  if (with_evaluate)
+	    {
+	      text_start += (int) strlen (EVAL_PREFIX);
+	      text_end -= (int) strlen (EVAL_SUFFIX);
+	    }
+	  written = pt_trigger_text_as_written (parser, expression, stmt_str, 0, text_start, text_end, true);
+	  if (written != NULL)
+	    {
+	      new_trigger_stmt_str = strdup (written);
+	    }
+	  else
+	    {
+	      new_trigger_stmt_str = change_trigger_action_query (parser, expression, with_evaluate);
+	    }
+	  if (new_trigger_stmt_str == NULL)
+	    {
+	      assert (false);
+	      return NULL;
+	    }
 
-      if (*new_trigger_stmt)
-	{
-	  free_and_init (*new_trigger_stmt);
+	  if (*new_trigger_stmt)
+	    {
+	      free_and_init (*new_trigger_stmt);
+	    }
+	  *new_trigger_stmt = new_trigger_stmt_str;
 	}
-      *new_trigger_stmt = new_trigger_stmt_str;
 
       /*
        * A remote DML action is shipped as text and executed on the remote server.
@@ -1864,6 +2190,22 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
 
   /* record each class's CHN as of compile, so that pt_has_modified_class () can detect a later change */
   (void) parser_walk_tree (parser, statement, pt_set_class_chn, NULL, NULL, NULL);
+
+  if (statement != NULL)
+    {
+      PT_NODE *expression = statement->info.scope.stmt;
+
+      if (expression != NULL && expression->node_type == PT_TRIGGER_ACTION)
+	{
+	  expression = expression->info.trigger_action.expression;
+	}
+      if (expression != NULL)
+	{
+	  do_note_evaluated_privileges (parser, expression, true);
+	}
+      statement->privileges = parser->privileges;
+      pt_record_privilege_chn (parser, statement);
+    }
 
   return statement;
 }
@@ -2080,6 +2422,7 @@ int
 pt_exec_trigger_stmt (PARSER_CONTEXT * parser, PT_NODE * trigger_stmt, DB_OBJECT * object1, DB_OBJECT * object2,
 		      DB_VALUE * result)
 {
+  PT_PRIVILEGE_LIST *checked = NULL, *outer_checked;
   int error = NO_ERROR;
   PT_NODE *node;
   PT_NODE *tmp_trigger = NULL;
@@ -2186,6 +2529,30 @@ pt_exec_trigger_stmt (PARSER_CONTEXT * parser, PT_NODE * trigger_stmt, DB_OBJECT
       return er_errid ();
     }
 
+  if (tmp_trigger->info.scope.stmt != NULL)
+    {
+      TRIGGER_EXEC_INFO object_info = exec_info;
+
+      /* the server decides the classes that the paths go through before they are evaluated */
+      (void) parser_walk_tree (parser, tmp_trigger->info.scope.stmt, pt_set_trigger_obj_pre, (void *) &object_info,
+			       NULL, NULL);
+      node = tmp_trigger->info.scope.stmt;
+      if (node->node_type == PT_TRIGGER_ACTION)
+	{
+	  node = node->info.trigger_action.expression;
+	}
+      error = (node != NULL) ? do_check_statement_privileges (parser, node, &checked) : NO_ERROR;
+      if (error != NO_ERROR)
+	{
+	  if (checked != parser->privileges)
+	    {
+	      pt_free_privilege_list (parser, checked);
+	    }
+	  parser_free_tree (parser, tmp_trigger);
+	  return error;
+	}
+    }
+
   (void) parser_walk_tree (parser, tmp_trigger->info.scope.stmt, pt_set_trigger_obj_pre, (void *) &exec_info,
 			   pt_set_trigger_obj_post, (void *) &exec_info);
 
@@ -2198,7 +2565,15 @@ pt_exec_trigger_stmt (PARSER_CONTEXT * parser, PT_NODE * trigger_stmt, DB_OBJECT
   save_is_evaluating = parser->flag.is_evaluating_trigger_expression;
   parser->flag.is_evaluating_trigger_expression =
     (node != NULL && (node->node_type == PT_EVALUATE || node->node_type == PT_METHOD_CALL));
+  /* decided once: a refusal in the middle would undo a part of the action, which eval_action () may run again */
+  outer_checked = parser->checked_privileges;
+  parser->checked_privileges = checked;
   error = do_scope (parser, tmp_trigger);
+  parser->checked_privileges = outer_checked;
+  if (checked != parser->privileges)
+    {
+      pt_free_privilege_list (parser, checked);
+    }
   parser->flag.is_evaluating_trigger_expression = save_is_evaluating;
   if (unhide1)
     {

@@ -82,6 +82,7 @@
 #include "vacuum.h"
 #include "tde.h"
 #include "porting.h"
+#include "privilege_sr.hpp"
 #include "log_manager.h"
 #include "catalog_class.h"
 #include "system_metadata_version.h"
@@ -2632,6 +2633,18 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       error_code = ER_FAILED;
       goto error;
     }
+
+#if defined (SERVER_MODE)
+  /* a database of another catalog version fails below */
+  if (log_Gl.hdr.sysmeta_version == SYSTEM_METADATA_VERSION)
+    {
+      error_code = privilege_initialize (thread_p);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
+    }
+#endif /* SERVER_MODE */
 
   /*
    * Remove any database temporary volumes

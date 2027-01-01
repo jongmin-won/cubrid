@@ -284,6 +284,8 @@ extern int sm_add_trigger (DB_OBJECT * classop, const char *attribute, int class
 
 extern int sm_drop_trigger (DB_OBJECT * classop, const char *attribute, int class_attribute, DB_OBJECT * trigger);
 
+extern int sm_change_trigger (DB_OBJECT * classop, const char *attribute, int class_attribute, DB_OBJECT * trigger);
+
 /* Optimized trigger checker for the object manager */
 extern int sm_active_triggers (MOP class_mop, SM_CLASS * class_, DB_TRIGGER_EVENT event_type);
 
@@ -327,7 +329,7 @@ extern int classobj_rename_foreign_key_ref (DB_SEQ ** properties, const BTID * b
 extern int classobj_drop_foreign_key_ref (DB_SEQ ** properties, const BTID * btid, const char *name);
 
 /* currently this is a private function to be called only by AU_SET_USER */
-extern int sc_set_current_schema (MOP user);
+extern int sc_set_current_schema (MOP user, const char *user_name);
 extern const char *sc_current_schema_name (void);
 extern MOP sc_current_schema_owner (void);
 extern void sc_clear_current_schema (void);

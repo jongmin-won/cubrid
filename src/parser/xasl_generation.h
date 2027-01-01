@@ -122,7 +122,7 @@ struct aggregate_info
   PT_NODE *out_names;
   PT_NODE *args;
   DB_VALUE **grbynum_valp;
-  const char *class_name;
+  DB_OBJECT *class_;		/* the class COUNT(*), MIN and MAX are optimized on */
   int flag_agg_optimize;
   int flag_agg_min_max_optimized;
   QO_PLAN *qo_plan;

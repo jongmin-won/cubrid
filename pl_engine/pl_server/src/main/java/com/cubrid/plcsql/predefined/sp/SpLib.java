@@ -75,16 +75,32 @@ public class SpLib {
     // What the direct calls in a single activation of a generated routine have looked up, in two
     // slot spaces. See the comment above JavaCodeWriter.hasDirectCalls().
     public static class DirectCallCache {
-        public final boolean[] authChecked;
+        // the number of the server's answer that let the call pass, 0 if none is kept
+        private final long[] passedNumber;
         public final String[] ownerName;
         public final Class<?>[] targetClass;
         public final Method[] method;
 
         public DirectCallCache(int classSlots, int methodSlots) {
-            authChecked = new boolean[classSlots];
+            passedNumber = new long[classSlots];
             ownerName = new String[classSlots];
             targetClass = new Class<?>[classSlots];
             method = new Method[methodSlots];
+        }
+
+        public boolean isAuthChecked(int slot) {
+            return passedNumber[slot] != 0
+                    && passedNumber[slot] == Context.getCurrentExecuteThread().getPassedNumber();
+        }
+
+        public void setAuthChecked(int slot) {
+            passedNumber[slot] = Context.getCurrentExecuteThread().getPassedNumber();
+        }
+
+        // the routine may have been replaced since its method was looked up
+        public boolean hasMethod(int methodSlot, int classSlot) {
+            return method[methodSlot] != null
+                    && method[methodSlot].getDeclaringClass() == targetClass[classSlot];
         }
     }
 

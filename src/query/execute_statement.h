@@ -60,6 +60,8 @@ extern int do_rename_server (PARSER_CONTEXT * parser, PT_NODE * statement);
 extern int do_alter_server (PARSER_CONTEXT * parser, PT_NODE * statement);
 
 
+extern const char *do_get_server_name (PARSER_CONTEXT * parser, DB_OBJECT * server_object);
+extern MOP server_find_by_name (const char *name);
 extern int get_dblink_info_from_dbserver (PARSER_CONTEXT * parser, PT_NODE * server_name, PT_NODE * owner_name,
 					  DB_VALUE * out_val);
 extern int get_dblink_owner_name_from_dbserver (PARSER_CONTEXT * parser, PT_NODE * server_nm, PT_NODE * owner_nm,
@@ -157,6 +159,10 @@ extern int do_statements (PARSER_CONTEXT * parser, PT_NODE * statement_list);
 extern int do_internal_statements (PARSER_CONTEXT * parser, PT_NODE * internal_stmt_list, const int phase);
 #endif
 extern int do_prepare_statement (PARSER_CONTEXT * parser, PT_NODE * statement);
+extern void do_note_evaluated_privileges (PARSER_CONTEXT * parser, PT_NODE * statement, bool is_trigger);
+extern int do_check_unsent_privileges (PARSER_CONTEXT * parser);
+extern int do_check_statement_privileges (PARSER_CONTEXT * parser, PT_NODE * statement,
+					  PT_PRIVILEGE_LIST ** checked = NULL);
 extern int do_execute_statement (PARSER_CONTEXT * parser, PT_NODE * statement);
 extern int do_check_internal_statements (PARSER_CONTEXT * parser, PT_NODE * statement,
 					 /* PT_NODE * internal_stmt_list, */

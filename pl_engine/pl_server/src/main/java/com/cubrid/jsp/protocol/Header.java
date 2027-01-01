@@ -5,6 +5,7 @@ import com.cubrid.jsp.data.CUBRIDUnpacker;
 public class Header {
 
     public long sessionId; // DB SESSION ID
+    public long passedNumber; // see ExecuteThread.getPassedNumber()
     public int code; // code
 
     /* for runtime */
@@ -13,6 +14,7 @@ public class Header {
 
     public Header(CUBRIDUnpacker unpacker) {
         sessionId = unpacker.unpackBigint();
+        passedNumber = unpacker.unpackBigint();
         code = unpacker.unpackInt();
     }
 

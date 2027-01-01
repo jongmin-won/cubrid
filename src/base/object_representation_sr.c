@@ -768,6 +768,20 @@ or_class_hfid (RECDES * record, HFID * hfid)
 }
 
 /*
+ * or_class_owner () - Extracts the owner from the disk representation of a class
+ */
+void
+or_class_owner (RECDES * record, OID * owner)
+{
+  char *ptr;
+
+  assert (OR_GET_OFFSET_SIZE (record->data) == BIG_VAR_OFFSET_SIZE);
+
+  ptr = record->data + OR_FIXED_ATTRIBUTES_OFFSET (record->data, ORC_CLASS_VAR_ATT_COUNT);
+  OR_GET_OID (ptr + ORC_CLASS_OWNER, owner);
+}
+
+/*
  * or_class_tde_algorithm, () - Extracts the tde algorithm from the disk representation of a class
  *   return: void
  *   record(in): packed disk record containing class
